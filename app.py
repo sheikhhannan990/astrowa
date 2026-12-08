@@ -14,10 +14,14 @@ from datetime import datetime, timedelta, timezone
 import shutil
 import subprocess
 import tempfile
+import uuid
 import requests
 from supabase import create_client
 
 load_dotenv()
+
+import security  # noqa: E402  (needs env loaded)
+import shopify_admin  # noqa: E402
 
 # Logging: route everything to stderr so it shows up in PythonAnywhere's
 # Error log (the same log where httpx prints its outgoing request lines).
@@ -64,6 +68,12 @@ except ValueError:
     BANK_DEPOSIT_DISCOUNT = 0.0
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "").strip()
+
+# Sign-in. While false, requests without a sign-in token still work the old
+# way ("who's using this device" picker) so the current inbox keeps running
+# during the switch-over. Set AUTH_REQUIRED=true once everyone has a login and
+# the new frontend is live: from then on every inbox request must be signed in.
+AUTH_REQUIRED = (os.getenv("AUTH_REQUIRED") or "").strip().lower() in ("1", "true", "yes", "on")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
@@ -256,19 +266,97 @@ def _staff_for_id(staff_id):
     return staff
 
 
-def require_staff():
-    """Route decorator: passes the team member using this device as `staff`
-    (or "Unknown" if the device hasn't picked a name). Never blocks — the
-    inbox stays open to anyone with the link, as before."""
+def _staff_for_auth_user(user):
+    """The active team member for a signed-in Supabase user, or None.
+
+    Matched by auth user id; the first time, matched by (confirmed) email and
+    linked, so an admin can create the login in Supabase and the matching
+    team member is connected automatically."""
+    cache_key = f"auth:{user['id']}"
+    now = time.time()
+    with _STAFF_LOCK:
+        hit = _STAFF_CACHE.get(cache_key)
+        if hit and hit[0] > now:
+            return hit[1]
+    staff = _lookup_staff_for_auth_user(user)
+    with _STAFF_LOCK:
+        if len(_STAFF_CACHE) > 200:
+            _STAFF_CACHE.clear()
+        _STAFF_CACHE[cache_key] = (now + _STAFF_CACHE_SECONDS, staff)
+    return staff
+
+
+def _lookup_staff_for_auth_user(user):
+    try:
+        rows = supabase.table("staff").select("*").eq("auth_user_id", user["id"]).limit(1).execute().data or []
+        if not rows and user.get("email") and user.get("email_confirmed"):
+            candidates = supabase.table("staff").select("*").ilike("email", user["email"]).execute().data or []
+            candidates = [c for c in candidates
+                          if (c.get("email") or "").strip().lower() == user["email"] and not c.get("auth_user_id")]
+            if len(candidates) == 1:
+                supabase.table("staff").update({"auth_user_id": user["id"]}).eq("user_id", candidates[0]["user_id"]).execute()
+                rows = [dict(candidates[0], auth_user_id=user["id"])]
+                log.info(f"Linked login {user['email']} to team member {candidates[0].get('name')}")
+    except Exception as e:
+        log.warning(f"staff lookup for signed-in user failed: {e}")
+        return None
+    staff = rows[0] if rows else None
+    if not staff or not staff.get("active"):
+        return None
+    return staff
+
+
+def _bearer_token():
+    header = request.headers.get("Authorization", "")
+    if header[:7].lower() == "bearer ":
+        return header[7:].strip()
+    return ""
+
+
+def _auth_error(message, status):
+    return jsonify({"success": False, "error": message, "auth": status}), status
+
+
+def require_staff(roles=None):
+    """Route decorator: passes the signed-in team member as `staff`.
+
+    * Signed-in request (Authorization: Bearer …): the token is checked with
+      Supabase; unknown or deactivated people get 401/403.
+    * No token: rejected when AUTH_REQUIRED is on. While it's off (during the
+      switch-over) the old device picker header is still accepted.
+    * roles=("admin",): only those roles may call the route (checked here on
+      the server, so hiding a button is never the only protection)."""
+    allowed = tuple(roles) if roles else None
+
     def wrap(fn):
         @functools.wraps(fn)
         def inner(*args, **kwargs):
             if request.method == "OPTIONS":
                 return "", 204
-            staff = _staff_for_id(request.headers.get("X-Staff-Id", "").strip()) or _UNKNOWN_STAFF
+            token = _bearer_token()
+            if token:
+                user = security.verify_access_token(token, SUPABASE_URL)
+                if not user:
+                    return _auth_error("Your session has expired. Please sign in again.", 401)
+                staff = _staff_for_auth_user(user)
+                if not staff:
+                    return _auth_error("This login isn't set up as a team member. Ask an admin.", 403)
+            elif AUTH_REQUIRED:
+                return _auth_error("Please sign in.", 401)
+            else:
+                staff = _staff_for_id(request.headers.get("X-Staff-Id", "").strip()) or _UNKNOWN_STAFF
+            if allowed and staff.get("role") not in allowed:
+                return _auth_error("Only an admin can do this.", 403)
             return fn(*args, staff=staff, **kwargs)
         return inner
     return wrap
+
+
+ADMIN_ONLY = ("admin",)
+
+
+def is_admin(staff):
+    return (staff or {}).get("role") == "admin"
 
 
 def log_activity(staff, kind, summary, conversation_id=None, order_id=None, meta=None):
@@ -1217,7 +1305,7 @@ def log_incoming_message(payload, message):
                 set_order_stage(order, "confirmed", "Customer", via="button", sync_conversation=False)
             elif order and is_cancel_intent and order["stage"] in ("pending", "confirmed"):
                 set_order_stage(order, "cancelled", "Customer", reason="Customer cancelled on WhatsApp",
-                                sync_conversation=False)
+                                sync_conversation=False, review=True)
         except Exception as e:
             log.warning(f"order stage update from customer reply failed: {e}")
 
@@ -1319,9 +1407,16 @@ def log_message_status(payload, status_event):
 # SHOPIFY: ORDER CREATED
 # =========================
 
+def _shopify_webhook_allowed():
+    raw = request.get_data(cache=True)
+    return security.check_webhook("shopify", raw, request.headers.get("X-Shopify-Hmac-Sha256", ""))
+
+
 @app.route("/shopify/order-created", methods=["POST"])
 def order_created():
-    order = request.json or {}
+    if not _shopify_webhook_allowed():
+        return "Invalid signature", 401
+    order = request.get_json(silent=True) or {}
     extracted = extract_order_data(order)
 
     webhook_id = request.headers.get("X-Shopify-Webhook-Id")
@@ -1455,7 +1550,9 @@ def _handle_order_created(order, extracted, phone, shopify_order_id, use_bank_te
 
 @app.route("/shopify/order-fulfilled", methods=["POST"])
 def order_fulfilled():
-    order = request.json or {}
+    if not _shopify_webhook_allowed():
+        return "Invalid signature", 401
+    order = request.get_json(silent=True) or {}
     extracted = extract_fulfillment_data(order)
 
     webhook_id = request.headers.get("X-Shopify-Webhook-Id")
@@ -1508,8 +1605,13 @@ def _handle_order_fulfilled(extracted, phone):
             .eq("order_number", extracted["order_number"]).limit(1).execute()
         ).data or []
         if rows and rows[0]["stage"] not in ("shipped", "delivered", "returned"):
+            was_ready = rows[0].get("ready")
             update_order(rows[0]["id"], {"tracking_number": _real_tracking_number(extracted.get("tracking_number"))})
             set_order_stage(rows[0], "shipped", "Shopify", sync_conversation=False)
+            if was_ready:
+                # Keep Shopify's tag list clean; harmless if it fails because
+                # the "Ready to book" view only shows unfulfilled orders.
+                threading.Thread(target=_remove_ready_tag_after_ship, args=(rows[0],), daemon=True).start()
     except Exception as e:
         log.warning(f"order shipped update failed: {e}")
 
@@ -1575,7 +1677,10 @@ def verify_whatsapp_webhook():
 
 @app.route("/whatsapp/webhook", methods=["POST"])
 def whatsapp_webhook():
-    payload = request.json
+    raw = request.get_data(cache=True)
+    if not security.check_webhook("meta", raw, request.headers.get("X-Hub-Signature-256", "")):
+        return "Invalid signature", 401
+    payload = request.get_json(silent=True) or {}
 
     print("\n===== WHATSAPP WEBHOOK RECEIVED =====")
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -1984,6 +2089,19 @@ def set_conversation_status(conversation_id, staff):
         new_tag = data.get("last_template")
         if new_tag not in _MANUALLY_SETTABLE_TAGS:
             return jsonify({"success": False, "error": f"tag '{new_tag}' is not manually settable"}), 400
+        if new_tag == TEMPLATE_TAG_PAID:
+            # Marking paid is a payment verification: admins only, and it goes
+            # through the same path as the order "Mark paid" button (Shopify too).
+            if not is_admin(staff):
+                return jsonify({"success": False, "error": "Only an admin can mark a payment as received."}), 403
+            order = current_order_for_conversation(conversation_id)
+            if not order:
+                return jsonify({"success": False, "error": "No order linked to this chat."}), 400
+            ok, err, _order = _mark_paid(order, staff, notify=False)
+            if not ok:
+                return jsonify({"success": False, "error": err}), 400
+            conv = _conversation(conversation_id)
+            return jsonify({"success": True, "conversation": conv}), 200
         update["last_template"] = new_tag
         # Setting paid implicitly means the conversation is not cancelled.
         if new_tag == TEMPLATE_TAG_PAID:
@@ -2064,7 +2182,7 @@ def _purge_conversations(conversation_ids):
 
 
 @app.route("/conversations/<conversation_id>", methods=["DELETE", "OPTIONS"])
-@require_staff()
+@require_staff(ADMIN_ONLY)
 def delete_conversation(conversation_id, staff):
     """Hard-delete a single conversation and its messages.
 
@@ -2082,7 +2200,7 @@ def delete_conversation(conversation_id, staff):
 
 
 @app.route("/conversations/bulk-delete", methods=["POST", "OPTIONS"])
-@require_staff()
+@require_staff(ADMIN_ONLY)
 def bulk_delete_conversations(staff):
     """Hard-delete multiple conversations in one request.
 
@@ -2116,9 +2234,13 @@ def bulk_delete_conversations(staff):
 # messages sent are free-form replies the agent chooses to send.
 
 PKT = timezone(timedelta(hours=5))
-CALLING_HOURS = (18, 21)              # 6pm–9pm PKT
-UNREACHABLE_AFTER_ATTEMPTS = 3
-FIRST_RETRY_DELAY = timedelta(hours=2)
+# The order handler's shift (PKT). Retry calls are always scheduled inside it:
+# odd attempts → the evening round the same day, even attempts → next morning.
+SHIFT_HOURS = (11, 19)                # 11am–7pm PKT
+EVENING_CALL_HOUR = 17                # evening follow-up round starts 5pm
+MIN_RETRY_GAP = timedelta(hours=1)
+UNREACHABLE_AFTER_ATTEMPTS = 5        # ≈ 3 days of morning + evening tries
+CALLING_HOURS = SHIFT_HOURS           # kept for /config consumers
 
 # Working days to deliver, by city (used in the "Payment received" message
 # and the {days} quick-reply variable).
@@ -2143,6 +2265,7 @@ CANCEL_REASONS = [
 
 CALL_OUTCOMES = {
     "confirmed": "Confirmed on call",
+    "confirmed_ready": "Confirmed on call + READY",
     "no_answer": "No answer",
     "busy": "Busy / phone off",
     "call_back": "Asked to call back",
@@ -2165,6 +2288,7 @@ FLAG_LABELS = {
     "whatsapp_failed": "WhatsApp send failed",
     "refused_before": "Refused before",
     "important": "Important",
+    "shopify_sync_failed": "Shopify not updated",
 }
 _ADDRESS_FLAGS = {"address_incomplete", "village_address", "no_city", "address_issue"}
 
@@ -2218,11 +2342,14 @@ def now_utc():
     return datetime.now(timezone.utc)
 
 
+def _at_hour(local_dt, hour):
+    return local_dt.replace(hour=hour, minute=0, second=0, microsecond=0)
+
+
 def next_call_slot(after):
-    """Earliest moment at/after `after` that falls inside calling hours."""
+    """Earliest moment at/after `after` that falls inside the shift."""
     local = after.astimezone(PKT)
-    start = local.replace(hour=CALLING_HOURS[0], minute=0, second=0, microsecond=0)
-    end = local.replace(hour=CALLING_HOURS[1], minute=0, second=0, microsecond=0)
+    start, end = _at_hour(local, SHIFT_HOURS[0]), _at_hour(local, SHIFT_HOURS[1])
     if local < start:
         return start
     if local < end:
@@ -2230,13 +2357,25 @@ def next_call_slot(after):
     return start + timedelta(days=1)
 
 
+def _next_morning(now):
+    """Start of the next shift that begins after `now`."""
+    local = now.astimezone(PKT)
+    start = _at_hour(local, SHIFT_HOURS[0])
+    return start if local < start else start + timedelta(days=1)
+
+
 def call_retry_time(now, attempts):
-    """No answer: try again 2h later the first time, then next day's
-    calling hours."""
-    if attempts <= 1:
-        return next_call_slot(now + FIRST_RETRY_DELAY)
-    tomorrow = (now.astimezone(PKT) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return next_call_slot(tomorrow)
+    """When to call again after `attempts` unanswered calls.
+
+    Odd attempt (1st, 3rd…): the evening round the same day (5pm, or an hour
+    from now if later), as long as that's before the shift ends; otherwise
+    next morning. Even attempt: next morning."""
+    local = now.astimezone(PKT)
+    if attempts % 2 == 1:
+        evening = max(_at_hour(local, EVENING_CALL_HOUR), local + MIN_RETRY_GAP)
+        if evening < _at_hour(local, SHIFT_HOURS[1]):
+            return evening
+    return _next_morning(now)
 
 
 def _fmt_pkt(dt_value):
@@ -2306,10 +2445,157 @@ def create_followup(conversation_id, order_id, kind, due_at, note=None, by_name=
     return rows[0] if rows else None
 
 
-def set_order_stage(order, stage, by_name, via=None, reason=None, sync_conversation=True):
+# ---------- Shopify sync (READY tag, paid, address) ----------
+
+def _resolve_shopify_id(order):
+    """Numeric Shopify id for an order, looked up by order number (and saved)
+    for older rows that were created without it. Raises ShopifyError."""
+    sid = str(order.get("shopify_order_id") or "").strip()
+    if sid:
+        return sid
+    sid = shopify_admin.find_order_id_by_name(order.get("order_number"))
+    if not sid:
+        raise shopify_admin.ShopifyError(f"Order {order.get('order_number')} wasn't found in Shopify.")
+    try:
+        update_order(order["id"], {"shopify_order_id": sid})
+    except Exception as e:
+        log.warning(f"saving shopify_order_id failed: {e}")
+    return sid
+
+
+def _remove_ready_tag_quietly(order, who):
+    """Best-effort READY tag removal (cancel / follow-up paths). On failure the
+    order is flagged so the team can fix it before booking."""
+    if not shopify_admin.configured():
+        return
+    try:
+        shopify_admin.remove_tags(_resolve_shopify_id(order), [shopify_admin.READY_TAG])
+    except Exception as e:
+        log.warning(f"READY tag removal failed for {order.get('order_number')}: {e}")
+        try:
+            change_flags(order, add=["shopify_sync_failed"])
+            log_activity({"name": who}, "shopify", f"⚠ Couldn't remove READY from {order.get('order_number')} in Shopify",
+                         order_id=order.get("id"), conversation_id=order.get("conversation_id"),
+                         meta={"error": str(e)[:300]})
+        except Exception:
+            pass
+
+
+def _remove_ready_tag_after_ship(order):
+    if not shopify_admin.configured():
+        return
+    try:
+        shopify_admin.remove_tags(_resolve_shopify_id(order), [shopify_admin.READY_TAG])
+    except Exception as e:
+        log.info(f"READY tag cleanup after shipping skipped for {order.get('order_number')}: {e}")
+
+
+def ready_blocker(order):
+    """Why this order can't be marked READY (None if it can)."""
+    if order.get("stage") == "shipped":
+        return "This order is already shipped."
+    if order.get("stage") in ("cancelled", "returned", "delivered"):
+        return "This order is cancelled/closed — it can't be booked."
+    if order.get("payment_method") == "bank" and order.get("payment_status") != "paid":
+        return "Bank deposit not verified yet — an admin must mark it paid first (or switch it to COD)."
+    if order.get("stage") != "confirmed":
+        return "Confirm the order with the customer first."
+    return None
+
+
+def _set_ready(order, staff):
+    """Mark READY: Shopify tag first, then our record. Returns (ok, error, order)."""
+    blocker = ready_blocker(order)
+    if blocker:
+        return False, blocker, order
+    if order.get("ready"):
+        return True, None, order
+    try:
+        shopify_admin.add_tags(_resolve_shopify_id(order), [shopify_admin.READY_TAG])
+    except shopify_admin.ShopifyError as e:
+        return False, f"{e} — nothing was changed.", order
+    who = staff.get("name") or "Staff"
+    updated = update_order(order["id"], {
+        "ready": True, "ready_at": now_utc().isoformat(), "ready_by": who,
+        "flags": [f for f in (order.get("flags") or []) if f != "shopify_sync_failed"],
+    }) or order
+    close_followups(order_id=order["id"], kinds=["call", "awaiting_customer"], by_name=who)
+    log_activity(staff, "ready", f"Marked {order['order_number']} READY", conversation_id=order.get("conversation_id"),
+                 order_id=order["id"])
+    return True, None, updated
+
+
+def _unset_ready(order, staff, reason=None):
+    if not order.get("ready"):
+        return True, None, order
+    try:
+        shopify_admin.remove_tags(_resolve_shopify_id(order), [shopify_admin.READY_TAG])
+    except shopify_admin.ShopifyError as e:
+        return False, f"{e} — READY is still on.", order
+    updated = update_order(order["id"], {"ready": False, "ready_at": None, "ready_by": None}) or order
+    log_activity(staff, "ready", f"Removed READY from {order['order_number']}" + (f" ({reason})" if reason else ""),
+                 conversation_id=order.get("conversation_id"), order_id=order["id"])
+    return True, None, updated
+
+
+def _mark_paid(order, staff, notify=False):
+    """Admin verified a bank payment: Shopify paid + READY, then our record.
+    Returns (ok, error_or_warning, order)."""
+    if not is_admin(staff):
+        return False, "Only an admin can mark a payment as received.", order
+    if order.get("payment_method") != "bank":
+        return False, "This is a COD order — there's no bank payment to verify.", order
+    if order.get("payment_status") == "paid":
+        return True, None, order
+    if order.get("stage") in ("cancelled", "shipped", "returned", "delivered"):
+        return False, f"This order is {order.get('stage')}, so it can't be marked paid.", order
+    warning = None
+    if shopify_admin.configured():
+        try:
+            sid = _resolve_shopify_id(order)
+            shopify_admin.mark_as_paid(sid)
+            shopify_admin.add_tags(sid, [shopify_admin.READY_TAG])
+        except shopify_admin.ShopifyError as e:
+            return False, f"{e} — the order was NOT marked paid.", order
+        ready_fields = {"ready": True, "ready_at": now_utc().isoformat(), "ready_by": staff.get("name")}
+    else:
+        warning = "Marked paid here only — Shopify isn't connected yet, so mark it paid in Shopify too."
+        ready_fields = {}
+    who = staff.get("name") or "Admin"
+    order = update_order(order["id"], dict({
+        "payment_status": "paid",
+        "payment_verified_at": now_utc().isoformat(),
+        "payment_verified_by": who,
+    }, **ready_fields)) or order
+    order = set_order_stage(order, "confirmed", who, via="payment")
+    summary = f"Verified payment for {order['order_number']} — marked PAID" + (" + READY" if ready_fields else "")
+    conv_id = order.get("conversation_id")
+    if notify and conv_id:
+        conv = _conversation(conv_id)
+        text = PAYMENT_RECEIVED_TEXT.format(days=delivery_days_for(order.get("city")))
+        ok, result, _ = deliver_text(staff, conv_id, conv["phone"], text, order_id=order["id"],
+                                     kind="message", summary=f"Sent payment received ({order['order_number']})")
+        if ok:
+            summary += " & notified customer"
+        else:
+            warning = f"Marked paid, but the WhatsApp message failed: {result}"
+    log_activity(staff, "payment", summary, conversation_id=conv_id, order_id=order["id"])
+    return True, warning, order
+
+
+def set_order_stage(order, stage, by_name, via=None, reason=None, sync_conversation=True, review=False):
     """Move an order to a new stage and keep the chat's status tag in step
-    (when this is the chat's latest order)."""
+    (when this is the chat's latest order).
+
+    review=True (cancellations by the customer): the order waits in the
+    handler's "Cancelled — check" list until he has confirmed it."""
     fields = {"stage": stage, "stage_changed_at": now_utc().isoformat(), "stage_changed_by": by_name}
+    if stage != "confirmed" and order.get("ready"):
+        # Cancelled / back to pending / shipped: it must leave "Ready to book".
+        fields.update(ready=False, ready_at=None, ready_by=None)
+        if stage != "shipped":
+            _remove_ready_tag_quietly(order, by_name)
+    fields["cancel_review_needed"] = bool(review) if stage == "cancelled" else False
     if stage == "confirmed":
         fields["confirmed_via"] = via or "manual"
         fields["cancel_reason"] = None
@@ -2377,7 +2663,9 @@ def record_order(extracted, phone, shopify_order_id, payment_method, conversatio
     """Create (or refresh) the orders row for a Shopify order. Never raises."""
     try:
         address = extracted.get("shipping_address") or {}
-        flags = order_flags(phone, address) + list(extra_flags)
+        # The handler checks every address by eye, so no automatic address
+        # warnings any more — only the phone-number check stays.
+        flags = [f for f in order_flags(phone, address) if f not in _ADDRESS_FLAGS] + list(extra_flags)
         if customer_refused_before(phone):
             flags.append("refused_before")
         existing = (
@@ -2401,6 +2689,7 @@ def record_order(extracted, phone, shopify_order_id, payment_method, conversatio
             "total": _parse_amount(extracted.get("total_price")),
             "items_text": extracted.get("products_text"),
             "payment_method": payment_method,
+            "payment_status": "bank_pending" if payment_method == "bank" else "none",
             "shipping_address": address or None,
             "city": address.get("city"),
             "flags": flags,
@@ -2559,7 +2848,8 @@ def _conversation(conversation_id):
 @app.route("/me", methods=["GET", "OPTIONS"])
 @require_staff()
 def me(staff):
-    return jsonify({"success": True, "staff": staff}), 200
+    safe = {k: staff.get(k) for k in ("user_id", "name", "email", "role", "active")}
+    return jsonify({"success": True, "staff": safe}), 200
 
 
 @app.route("/config", methods=["GET", "OPTIONS"])
@@ -2575,11 +2865,16 @@ def workflow_config(staff):
         "call_outcomes": CALL_OUTCOMES,
         "flag_labels": FLAG_LABELS,
         "payment_received_text": PAYMENT_RECEIVED_TEXT,
+        "shift_hours": {"start": SHIFT_HOURS[0], "end": SHIFT_HOURS[1]},
+        "shopify_connected": shopify_admin.configured(),
+        "ready_tag": shopify_admin.READY_TAG,
+        "bank_deposit_discount": BANK_DEPOSIT_DISCOUNT,
+        "auth_required": AUTH_REQUIRED,
     }), 200
 
 
 @app.route("/team", methods=["GET", "POST", "OPTIONS"])
-@require_staff()
+@require_staff(ADMIN_ONLY)
 def team(staff):
     if request.method == "GET":
         rows = supabase.table("staff").select("*").order("created_at").execute().data or []
@@ -2596,7 +2891,7 @@ def team(staff):
 
 
 @app.route("/team/<user_id>", methods=["PATCH", "OPTIONS"])
-@require_staff()
+@require_staff(ADMIN_ONLY)
 def team_member(user_id, staff):
     data = request.get_json(silent=True) or {}
     rows = supabase.table("staff").select("*").eq("user_id", user_id).limit(1).execute().data or []
@@ -2630,14 +2925,25 @@ def order_action(order_id, staff):
     """All order actions from the inbox, recorded with who did them.
 
     Body: {"action": ..., ...}
-      call         outcome, note?, callback_at? (ISO), address?, reason?
-      confirm      —
-      cancel       reason
-      reopen       —                       (back to pending)
-      mark_paid    notify (bool, default true)
-      send         message, quick_reply_id?, flag?, followup_hours?
-      edit_address address1, address2?, city?
-      clear_flag   flag
+      call            outcome, note?, callback_at? (ISO), address?, reason?
+                      outcomes: confirmed, confirmed_ready, no_answer, busy,
+                      call_back, wrong_number, address_corrected, cancelled
+      confirm         —
+      confirm_ready   —                      (confirm + READY in one step)
+      mark_ready      —                      (Shopify READY tag)
+      unready         reason?
+      edit_address    address1, address2?, city?   (saved to Shopify too)
+      cancel          reason                 (customer cancelled; Shopify untouched)
+      cancel_checked  reason?                (handler checked a customer cancellation)
+      reopen          —                      (back to pending)
+      returned        —
+      screenshot_in_chat —                   (bank: proof is in the chat)
+      switch_cod      —                      (bank → COD at full price)
+      mark_paid       notify?                (ADMIN: Shopify paid + READY)
+      payment_not_received note?             (ADMIN)
+      send            message, quick_reply_id?, flag?, followup_hours?
+      important       value
+      clear_flag      flag
     """
     data = request.get_json(silent=True) or {}
     action = data.get("action")
@@ -2648,11 +2954,25 @@ def order_action(order_id, staff):
     num = order["order_number"]
     conv_id = order.get("conversation_id")
     warning = None
+    is_bank_unpaid = order.get("payment_method") == "bank" and order.get("payment_status") != "paid"
+
+    def fail(message, status=400):
+        return jsonify({"success": False, "error": message, "order": get_order(order_id) or order}), status
 
     if action == "call":
         outcome = data.get("outcome")
         if outcome not in CALL_OUTCOMES:
-            return jsonify({"success": False, "error": "Unknown call outcome"}), 400
+            return fail("Unknown call outcome")
+        if outcome == "confirmed_ready":
+            blocker = None if order.get("stage") in ("pending", "confirmed") else ready_blocker(order)
+            if is_bank_unpaid:
+                blocker = "Bank deposit not verified yet — it can't be READY until an admin marks it paid."
+            if blocker:
+                return fail(blocker)
+        if outcome in ("no_answer", "busy") and order.get("ready"):
+            ok, err, order = _unset_ready(order, staff, reason="customer didn't pick up")
+            if not ok:
+                return fail(err)
         attempts = (order.get("call_attempts") or 0) + 1
         order = update_order(order_id, {
             "call_attempts": attempts, "last_call_outcome": outcome, "last_call_at": now_utc().isoformat(),
@@ -2662,27 +2982,42 @@ def order_action(order_id, staff):
         if outcome in ("no_answer", "busy"):
             if attempts >= UNREACHABLE_AFTER_ATTEMPTS:
                 order = change_flags(order, add=["unreachable"])
-                summary += " → unreachable, consider cancelling"
+                summary += " → unreachable"
             else:
                 due = call_retry_time(now_utc(), attempts)
                 create_followup(conv_id, order_id, "call", due, note=f"Retry call ({CALL_OUTCOMES[outcome]})",
                                 by_name=who, auto=True)
-                summary += f" → retry {_fmt_pkt(due)}"
+                summary += f" → call again {_fmt_pkt(due)}"
         elif outcome == "call_back":
             try:
                 due = datetime.fromisoformat((data.get("callback_at") or "").replace("Z", "+00:00"))
                 if due.tzinfo is None:
                     due = due.replace(tzinfo=PKT)
             except ValueError:
-                return jsonify({"success": False, "error": "Pick a call-back time"}), 400
+                return fail("Pick a call-back time")
             create_followup(conv_id, order_id, "call", due, note="Customer asked to call back", by_name=who)
             summary += f" → {_fmt_pkt(due)}"
         elif outcome == "wrong_number":
             order = change_flags(order, add=["wrong_number"])
-        if outcome in ("address_corrected", "confirmed") and (data.get("address") or "").strip():
-            order = _apply_address_edit(order, {"address1": data["address"].strip()}, who)
-        if outcome == "confirmed":
-            order = set_order_stage(order, "confirmed", who, via="call")
+        if outcome in ("address_corrected", "confirmed", "confirmed_ready") and (data.get("address") or "").strip():
+            ok, err, order = _apply_address_edit(order, {"address1": data["address"].strip()}, staff)
+            if not ok:
+                return fail(err)
+            if err:
+                warning = err
+        if outcome in ("confirmed", "confirmed_ready"):
+            if is_bank_unpaid:
+                # Bank orders become confirmed only when the payment is verified.
+                summary += " — will send payment"
+            else:
+                order = set_order_stage(order, "confirmed", who, via="call")
+                order = change_flags(order, remove=["unreachable"])
+                if outcome == "confirmed_ready":
+                    ok, err, order = _set_ready(order, staff)
+                    if not ok:
+                        warning = f"Confirmed, but not marked READY: {err}"
+                    else:
+                        summary += " + READY"
         elif outcome == "cancelled":
             order = set_order_stage(order, "cancelled", who, reason=data.get("reason") or "Cancelled on call")
             summary += f" ({order.get('cancel_reason')})"
@@ -2691,14 +3026,52 @@ def order_action(order_id, staff):
         log_activity(staff, "call", summary, conversation_id=conv_id, order_id=order_id,
                      meta={"outcome": outcome, "attempt": attempts})
 
-    elif action == "confirm":
-        order = set_order_stage(order, "confirmed", who, via="manual")
-        log_activity(staff, "stage", f"Confirmed {num}", conversation_id=conv_id, order_id=order_id)
+    elif action in ("confirm", "confirm_ready"):
+        if is_bank_unpaid:
+            return fail("Bank deposit not verified yet — an admin must mark it paid (or switch it to COD).")
+        if order.get("stage") not in ("pending", "confirmed"):
+            return fail(f"This order is {order.get('stage')} — reopen it first.")
+        if order.get("stage") != "confirmed":
+            order = set_order_stage(order, "confirmed", who, via="manual")
+            log_activity(staff, "stage", f"Confirmed {num}", conversation_id=conv_id, order_id=order_id)
+        if action == "confirm_ready":
+            ok, err, order = _set_ready(order, staff)
+            if not ok:
+                return fail(err)
+
+    elif action == "mark_ready":
+        ok, err, order = _set_ready(order, staff)
+        if not ok:
+            return fail(err)
+
+    elif action == "unready":
+        ok, err, order = _unset_ready(order, staff, reason=(data.get("reason") or "").strip() or None)
+        if not ok:
+            return fail(err)
+
+    elif action == "edit_address":
+        ok, err, order = _apply_address_edit(order, data, staff)
+        if not ok:
+            return fail(err)
+        warning = err
 
     elif action == "cancel":
         reason = (data.get("reason") or "").strip() or "Other"
+        if order.get("stage") in ("shipped", "delivered", "returned"):
+            return fail("This order is already shipped.")
         order = set_order_stage(order, "cancelled", who, reason=reason)
-        log_activity(staff, "stage", f"Cancelled {num} ({reason})", conversation_id=conv_id, order_id=order_id)
+        log_activity(staff, "stage", f"Customer cancelled {num} ({reason})", conversation_id=conv_id, order_id=order_id)
+
+    elif action == "cancel_checked":
+        if order.get("stage") != "cancelled":
+            return fail("This order isn't cancelled.")
+        fields = {"cancel_review_needed": False}
+        reason = (data.get("reason") or "").strip()
+        if reason:
+            fields["cancel_reason"] = reason
+        order = update_order(order_id, fields) or order
+        log_activity(staff, "stage", f"Checked cancellation of {num}" + (f" ({reason})" if reason else ""),
+                     conversation_id=conv_id, order_id=order_id)
 
     elif action == "returned":
         order = set_order_stage(order, "returned", who, sync_conversation=False)
@@ -2716,32 +3089,62 @@ def order_action(order_id, staff):
         log_activity(staff, "stage", f"Marked {num} returned", conversation_id=conv_id, order_id=order_id)
 
     elif action == "reopen":
+        if order.get("stage") in ("shipped", "delivered"):
+            return fail("This order is already shipped.")
         order = set_order_stage(order, "pending", who)
         log_activity(staff, "stage", f"Reopened {num} (back to pending)", conversation_id=conv_id, order_id=order_id)
 
+    elif action == "screenshot_in_chat":
+        if order.get("payment_method") != "bank":
+            return fail("This is a COD order.")
+        if order.get("payment_status") in ("paid", "screenshot_received"):
+            return jsonify({"success": True, "order": order, "warning": None}), 200
+        order = update_order(order_id, {"payment_status": "screenshot_received"}) or order
+        close_followups(order_id=order_id, kinds=["call", "awaiting_customer"], by_name=who)
+        log_activity(staff, "payment", f"Payment screenshot received for {num} (in chat) — waiting for admin",
+                     conversation_id=conv_id, order_id=order_id)
+
+    elif action == "switch_cod":
+        if order.get("payment_method") != "bank":
+            return fail("This order is already COD.")
+        if order.get("payment_status") == "paid":
+            return fail("This order is already paid — it can't be switched to COD.")
+        order = update_order(order_id, {
+            "payment_method": "cod", "payment_status": "none",
+            "flags": [f for f in (order.get("flags") or []) if f != "payment_pending"],
+        }) or order
+        _add_note(staff, conv_id, order_id, f"Switched {num} from bank deposit to COD (full price)")
+        log_activity(staff, "payment", f"Switched {num} to COD (full price)", conversation_id=conv_id, order_id=order_id)
+
     elif action == "mark_paid":
-        order = set_order_stage(order, "confirmed", who, via="payment")
-        summary = f"Marked {num} paid"
-        if data.get("notify", True) and conv_id:
-            conv = _conversation(conv_id)
-            text = PAYMENT_RECEIVED_TEXT.format(days=delivery_days_for(order.get("city")))
-            ok, result, _ = deliver_text(staff, conv_id, conv["phone"], text, order_id=order_id,
-                                         kind="message", summary=f"Sent payment received ({num})")
-            if ok:
-                summary += " & notified customer"
-            else:
-                warning = f"Marked paid, but the WhatsApp message failed: {result}"
-        log_activity(staff, "stage", summary, conversation_id=conv_id, order_id=order_id)
+        if not is_admin(staff):
+            return fail("Only an admin can mark a payment as received.", 403)
+        ok, err, order = _mark_paid(order, staff, notify=bool(data.get("notify", False)))
+        if not ok:
+            return fail(err)
+        warning = err
+
+    elif action == "payment_not_received":
+        if not is_admin(staff):
+            return fail("Only an admin can do this.", 403)
+        if order.get("payment_method") != "bank" or order.get("payment_status") == "paid":
+            return fail("There's no unverified bank payment on this order.")
+        order = update_order(order_id, {"payment_status": "not_received"}) or order
+        create_followup(conv_id, order_id, "call", now_utc(), note="Payment not received — tell the customer, offer COD",
+                        by_name=who, auto=True)
+        note = (data.get("note") or "").strip()
+        _add_note(staff, conv_id, order_id, f"Payment NOT received for {num}" + (f": {note}" if note else ""))
+        log_activity(staff, "payment", f"Payment not received for {num}", conversation_id=conv_id, order_id=order_id)
 
     elif action == "send":
         message = (data.get("message") or "").strip()
         if not message or not conv_id:
-            return jsonify({"success": False, "error": "Nothing to send"}), 400
+            return fail("Nothing to send")
         conv = _conversation(conv_id)
         ok, result, status = deliver_text(staff, conv_id, conv["phone"], message,
                                           quick_reply_id=data.get("quick_reply_id"), order_id=order_id)
         if not ok:
-            return jsonify({"success": False, "error": result}), status
+            return fail(result, status)
         if data.get("flag") in FLAG_LABELS:
             order = change_flags(order, add=[data["flag"]])
         hours = data.get("followup_hours")
@@ -2750,10 +3153,6 @@ def order_action(order_id, staff):
             create_followup(conv_id, order_id, "awaiting_customer", due,
                             note=f"No reply yet: {FLAG_LABELS.get(data.get('flag'), 'message sent')}",
                             by_name=who, auto=True)
-
-    elif action == "edit_address":
-        order = _apply_address_edit(order, data, who)
-        log_activity(staff, "address", f"Updated address for {num}", conversation_id=conv_id, order_id=order_id)
 
     elif action == "important":
         on = bool(data.get("value", True))
@@ -2768,22 +3167,40 @@ def order_action(order_id, staff):
                      conversation_id=conv_id, order_id=order_id)
 
     else:
-        return jsonify({"success": False, "error": f"Unknown action '{action}'"}), 400
+        return fail(f"Unknown action '{action}'")
 
     return jsonify({"success": True, "order": get_order(order_id) or order, "warning": warning}), 200
 
 
-def _apply_address_edit(order, data, who):
+def _apply_address_edit(order, data, staff):
+    """Save an address change in Shopify first, then here.
+
+    Returns (ok, error_or_warning, order). If Shopify isn't connected yet the
+    change is saved here only, with a warning."""
+    if order.get("stage") in ("shipped", "delivered", "returned"):
+        return False, "This order is already shipped — the address can't be changed.", order
+    changes = {k: data.get(k) for k in shopify_admin.ADDRESS_FIELDS if k in data and data.get(k) is not None}
+    if "address1" in changes and not (changes["address1"] or "").strip():
+        return False, "The address line can't be empty.", order
+    if not changes:
+        return False, "Nothing to change.", order
+    who = (staff or {}).get("name") or "Staff"
+    warning = None
+    if shopify_admin.configured():
+        try:
+            shopify_admin.update_shipping_address(_resolve_shopify_id(order), changes)
+        except shopify_admin.ShopifyError as e:
+            return False, f"{e} — the address was NOT changed.", order
+    else:
+        warning = "Saved here only — Shopify isn't connected yet, so update the address in Shopify too."
     address = dict(order.get("shipping_address") or {})
-    for key in ("address1", "address2", "city"):
-        if key in data and data[key] is not None:
-            address[key] = (data[key] or "").strip() or None
+    for key, value in changes.items():
+        address[key] = (value or "").strip() or None
     address = {k: v for k, v in address.items() if v}
-    remaining = [f for f in (order.get("flags") or []) if f not in _ADDRESS_FLAGS]
-    new_flags = remaining + [f for f in order_flags(order.get("phone"), address)
-                             if f in _ADDRESS_FLAGS and f != "address_incomplete"]
     updated = update_order(order["id"], {
-        "shipping_address": address, "city": address.get("city"), "flags": sorted(set(new_flags)),
+        "shipping_address": address, "city": address.get("city"),
+        "flags": [f for f in (order.get("flags") or []) if f not in _ADDRESS_FLAGS],
+        "address_updated_at": now_utc().isoformat(), "address_updated_by": who,
     }) or order
     conv_id = order.get("conversation_id")
     latest = current_order_for_conversation(conv_id) if conv_id else None
@@ -2792,7 +3209,10 @@ def _apply_address_edit(order, data, who):
             supabase.table("conversations").update({"shipping_address": address}).eq("id", conv_id).execute()
         except Exception as e:
             log.warning(f"conversation address sync failed: {e}")
-    return updated
+    log_activity(staff or {"name": who}, "address", f"Updated address for {order['order_number']}"
+                 + ("" if warning else " (Shopify updated)"),
+                 conversation_id=conv_id, order_id=order["id"], meta={"changes": changes})
+    return True, warning, updated
 
 
 # ---------- Notes ----------
@@ -2828,9 +3248,11 @@ def _add_note(staff, conversation_id, order_id, body, customer_level=False):
 def create_note(staff):
     data = request.get_json(silent=True) or {}
     body = (data.get("body") or "").strip()
-    if not body or not data.get("conversation_id"):
+    if not body:
         return jsonify({"success": False, "error": "Write a note first"}), 400
-    note = _add_note(staff, data["conversation_id"], data.get("order_id"), body[:2000],
+    if not data.get("conversation_id") and not data.get("order_id"):
+        return jsonify({"success": False, "error": "conversation_id or order_id is required"}), 400
+    note = _add_note(staff, data.get("conversation_id"), data.get("order_id"), body[:2000],
                      customer_level=bool(data.get("customer_level")))
     return jsonify({"success": True, "note": note}), 201
 
@@ -2892,6 +3314,174 @@ def no_reply_needed(conversation_id, staff):
     supabase.table("conversations").update({"needs_reply": False, "waiting_since": None}).eq("id", conversation_id).execute()
     log_activity(staff, "no_reply", "Marked chat as no reply needed", conversation_id=conversation_id)
     return jsonify({"success": True}), 200
+
+
+# ---------- Payment screenshots ----------
+
+PAYMENT_PROOFS_BUCKET = "payment-proofs"
+_PROOF_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf"}
+_MAX_PROOF_BYTES = 10 * 1024 * 1024
+
+
+@app.route("/orders/<order_id>/payment-screenshot", methods=["POST", "OPTIONS"])
+@require_staff()
+def upload_payment_screenshot(order_id, staff):
+    """The handler got a payment screenshot on WhatsApp Business: upload it
+    to the order and move it to "Screenshot received" for an admin to verify."""
+    order = get_order(order_id)
+    if not order:
+        return jsonify({"success": False, "error": "Order not found"}), 404
+    if order.get("payment_method") != "bank":
+        return jsonify({"success": False, "error": "This is a COD order."}), 400
+    if order.get("payment_status") == "paid":
+        return jsonify({"success": False, "error": "This order is already paid."}), 400
+    upload = request.files.get("file")
+    if not upload:
+        return jsonify({"success": False, "error": "Choose or paste the screenshot first."}), 400
+    content = upload.read(_MAX_PROOF_BYTES + 1)
+    if not content:
+        return jsonify({"success": False, "error": "That file is empty."}), 400
+    if len(content) > _MAX_PROOF_BYTES:
+        return jsonify({"success": False, "error": "That file is too big (max 10 MB)."}), 400
+    mime = (upload.mimetype or "").split(";")[0].strip().lower()
+    if mime not in _PROOF_TYPES:
+        return jsonify({"success": False, "error": "Upload a picture (JPG/PNG) or a PDF."}), 400
+    path = f"{order_id}/{uuid.uuid4().hex}{_PROOF_TYPES[mime]}"
+    try:
+        supabase.storage.from_(PAYMENT_PROOFS_BUCKET).upload(
+            path=path, file=content, file_options={"content-type": mime, "upsert": "false"})
+    except Exception as e:
+        log.exception(f"payment proof upload failed: {e}")
+        return jsonify({"success": False, "error": "Couldn't save the screenshot. Please try again."}), 500
+    row = (supabase.table("payment_screenshots").insert({
+        "order_id": order_id,
+        "conversation_id": order.get("conversation_id"),
+        "storage_path": path,
+        "mime_type": mime,
+        "uploaded_by_id": staff.get("user_id"),
+        "uploaded_by_name": staff.get("name"),
+    }).execute().data or [None])[0]
+    order = update_order(order_id, {"payment_status": "screenshot_received"}) or order
+    close_followups(order_id=order_id, kinds=["call", "awaiting_customer"], by_name=staff.get("name") or "Staff")
+    log_activity(staff, "payment", f"Uploaded payment screenshot for {order['order_number']} — waiting for admin",
+                 conversation_id=order.get("conversation_id"), order_id=order_id)
+    return jsonify({"success": True, "order": get_order(order_id) or order, "screenshot": row}), 201
+
+
+# ---------- Chats: mark read ----------
+
+@app.route("/conversations/<conversation_id>/read", methods=["POST", "OPTIONS"])
+@require_staff()
+def mark_conversation_read(conversation_id, staff):
+    supabase.table("conversations").update({"unread_count": 0}).eq("id", conversation_id).execute()
+    return jsonify({"success": True}), 200
+
+
+# ---------- Admin: import orders the webhooks missed ----------
+
+def _import_stage(node):
+    if node.get("cancelledAt"):
+        return "cancelled"
+    if (node.get("displayFulfillmentStatus") or "").upper() in ("FULFILLED", "PARTIALLY_FULFILLED"):
+        return "shipped"
+    return "pending"
+
+
+def import_shopify_orders(days, actor=None):
+    """Insert Shopify orders from the last `days` days that the inbox never
+    recorded. Never sends WhatsApp messages and never changes existing rows."""
+    since = (now_utc() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    existing = set()
+    start = 0
+    while True:
+        rows = (supabase.table("orders").select("order_number")
+                .gte("order_created_at", (now_utc() - timedelta(days=days + 2)).isoformat())
+                .range(start, start + 999).execute().data or [])
+        existing.update(r["order_number"] for r in rows)
+        if len(rows) < 1000:
+            break
+        start += 1000
+    added, skipped = 0, 0
+    for node in shopify_admin.iter_orders_since(since):
+        name = node.get("name")
+        if not name or name in existing:
+            skipped += 1
+            continue
+        addr = node.get("shippingAddress") or {}
+        cust = node.get("customer") or {}
+        raw_phone = (node.get("phone") or addr.get("phone")
+                     or ((cust.get("defaultPhoneNumber") or {}).get("phoneNumber")))
+        phone = format_phone(raw_phone) if raw_phone else ""
+        if not phone:
+            skipped += 1
+            continue
+        items = []
+        for li in ((node.get("lineItems") or {}).get("nodes") or []):
+            variant = (li.get("variantTitle") or "").strip()
+            title = (li.get("title") or "").strip()
+            label = f"{title} ({variant})" if variant and variant.lower() != "default title" else title
+            items.append(f"{label} x {li.get('quantity') or 1}")
+        address = {k: v for k, v in {
+            "name": addr.get("name") or " ".join(filter(None, [addr.get("firstName"), addr.get("lastName")])) or None,
+            "phone": addr.get("phone"), "address1": addr.get("address1"), "address2": addr.get("address2"),
+            "city": addr.get("city"), "province": addr.get("province"), "zip": addr.get("zip"),
+            "country": addr.get("country"), "company": addr.get("company"),
+        }.items() if v}
+        gateways = " ".join(node.get("paymentGatewayNames") or []).lower()
+        payment_method = "bank" if any(h in gateways for h in _BANK_GATEWAY_HINTS) else "cod"
+        stage = _import_stage(node)
+        conv = (supabase.table("conversations").select("id").eq("phone", phone)
+                .order("last_message_at", desc=True).limit(1).execute().data or [])
+        try:
+            amount = float(((node.get("totalPriceSet") or {}).get("shopMoney") or {}).get("amount") or 0)
+        except (TypeError, ValueError):
+            amount = None
+        record = {
+            "shopify_order_id": str(node.get("legacyResourceId") or "") or None,
+            "order_number": name,
+            "phone": phone,
+            "customer_name": address.get("name") or " ".join(filter(None, [cust.get("firstName"), cust.get("lastName")])) or None,
+            "conversation_id": conv[0]["id"] if conv else None,
+            "total": amount,
+            "items_text": ", ".join(items),
+            "payment_method": payment_method,
+            "payment_status": ("paid" if (node.get("displayFinancialStatus") or "").upper() == "PAID"
+                               else "bank_pending" if payment_method == "bank" and stage == "pending" else "none"),
+            "shipping_address": address or None,
+            "city": address.get("city"),
+            "stage": stage,
+            "stage_changed_by": "Import",
+            "imported": True,
+            "flags": ["not_on_whatsapp"] if not conv and stage == "pending" else [],
+            "order_created_at": node.get("createdAt"),
+        }
+        try:
+            supabase.table("orders").insert(record).execute()
+            added += 1
+            existing.add(name)
+        except Exception as e:
+            if _is_unique_violation(e):
+                skipped += 1
+            else:
+                log.warning(f"import of {name} failed: {e}")
+    if actor:
+        log_activity(actor, "import", f"Imported {added} missing Shopify orders (last {days} days)")
+    return added, skipped
+
+
+@app.route("/admin/import-shopify-orders", methods=["POST", "OPTIONS"])
+@require_staff(ADMIN_ONLY)
+def admin_import_shopify_orders(staff):
+    data = request.get_json(silent=True) or {}
+    try:
+        days = max(1, min(int(data.get("days") or 30), 90))
+    except (TypeError, ValueError):
+        days = 30
+    try:
+        added, skipped = import_shopify_orders(days, actor=staff)
+    except shopify_admin.ShopifyError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    return jsonify({"success": True, "added": added, "already_there": skipped}), 200
 
 
 # =========================

@@ -18,7 +18,7 @@ const RANGES = [
 const LOADED_DAYS = 31
 // Groups in the order they're shown: what needs action first.
 const GROUPS = ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled', 'returned']
-const WARNINGS = ['refused_before', 'not_on_whatsapp', 'village_address', 'address_incomplete', 'invalid_phone', 'wrong_number']
+const WARNINGS = ['refused_before', 'not_on_whatsapp', 'invalid_phone', 'wrong_number', 'unreachable', 'shopify_sync_failed']
 
 // Orders page: every order in a date range, grouped by status, with the
 // notes written on each — so it's easy to see what was followed up.
@@ -290,7 +290,8 @@ function OrderRow({ order, conv, notes, onOpen, onStar, isOpen }) {
         <div className="ol-line1">
           <span className="td-name">{name}</span>
           <span className="td-order">{order.order_number}</span>
-          {order.payment_method === 'bank' && <span className="td-flag td-flag-bank">Bank</span>}
+          {order.payment_method === 'bank' && <span className="td-flag td-flag-bank">Bank{order.payment_status === 'paid' ? ' · Paid' : ''}</span>}
+          {order.ready && order.stage === 'confirmed' && <span className="td-flag td-flag-ready">READY</span>}
           <span className="ol-spacer" />
           <span className="ol-amount">Rs. {Math.round(order.total || 0).toLocaleString('en-PK')}</span>
         </div>

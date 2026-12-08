@@ -1,45 +1,99 @@
-import { useEffect, useState } from 'react'
-import { orderAction, createNote, errorText } from '../utils/api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { orderAction, createNote, uploadPaymentScreenshot, errorText } from '../utils/api'
+import { supabase, signedUrl } from '../utils/supabaseClient'
+import { useIsAdmin } from '../utils/staffContext'
 import {
-  STAGE_LABELS, FLAG_LABELS, NOTE_PRESETS, DEFAULT_CANCEL_REASONS,
-  formatPkt, phoneForDialing, deliveryDays, whatsappLink,
+  STAGE_LABELS, FLAG_LABELS, PAYMENT_LABELS, DEFAULT_CANCEL_REASONS,
+  formatPkt, phoneForDialing, deliveryDays, whatsappLink, formatAddressLines, money,
+  pktLocalInputToISO, isoToPktLocalInput,
 } from '../utils/workflow'
+import ConfirmDialog from './ConfirmDialog'
 import './OrderPanel.css'
 
-// Warnings worth showing the agent (the rest are internal bookkeeping).
-const SHOWN_FLAGS = ['refused_before', 'not_on_whatsapp', 'village_address', 'address_incomplete', 'no_city', 'invalid_phone', 'wrong_number']
+// Warnings worth showing (the handler checks addresses himself, so there
+// are no automatic address warnings any more).
+const SHOWN_FLAGS = ['refused_before', 'not_on_whatsapp', 'invalid_phone', 'wrong_number', 'unreachable', 'shopify_sync_failed']
+const NOTE_PRESETS = ['Will send payment', 'Asked for complete address', 'Call back later', 'Wants to cancel']
 
-// Order details + notes for one chat. Kept deliberately simple: what the
-// order is, the one or two buttons that matter for its status, and notes.
+// What to do next, in one line, for the order's current state.
+function nextStep(order, followup, isAdmin) {
+  if (!order) return null
+  const bankUnpaid = order.payment_method === 'bank' && order.payment_status !== 'paid'
+  if (order.stage === 'shipped') return 'Booked and shipped.'
+  if (order.stage === 'cancelled') {
+    return order.cancel_review_needed
+      ? 'Customer cancelled. Check it wasn\'t by mistake, ask the reason, then mark it checked.'
+      : 'Cancelled.'
+  }
+  if (order.ready) return 'READY — book it from Shopify\'s "Ready to book" view.'
+  if (bankUnpaid) {
+    if (order.payment_status === 'screenshot_received') {
+      return isAdmin ? 'Check the bank, then mark PAID or Not received.' : 'Screenshot sent to admin — waiting for verification.'
+    }
+    if (order.payment_status === 'not_received') return 'Payment not found in the bank. Tell the customer and offer COD.'
+    return 'Ask the customer to send the payment (or switch to COD).'
+  }
+  if (followup && Date.parse(followup.due_at) > Date.now()) return `Next call ${formatPkt(followup.due_at)}.`
+  if (order.stage === 'confirmed') return 'Check the address. Complete → Mark READY. Not complete → call and update it.'
+  return 'Call the customer to confirm the order and the address.'
+}
+
 export default function OrderPanel({ conversation, orders, notes, config, focusOrderId, onOrderUpdated, onClose, isMobile }) {
+  const isAdmin = useIsAdmin()
   const [activeId, setActiveId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
-  const [cancelling, setCancelling] = useState(false)
+  const [notice, setNotice] = useState(null)
+  const [panel, setPanel] = useState(null) // 'cancel' | 'callback' | 'address' | 'checked'
   const [noteText, setNoteText] = useState('')
   const [copied, setCopied] = useState(false)
+  const [confirm, setConfirm] = useState(null) // { kind: 'paid' | 'not_received' | 'returned' }
+  const [followup, setFollowup] = useState(null)
+  const [shots, setShots] = useState([])
 
   useEffect(() => {
     setActiveId(null)
-    setCancelling(false)
+    setPanel(null)
     setError(null)
+    setNotice(null)
     setNoteText('')
   }, [conversation.id])
 
   const order = orders.find((o) => o.id === activeId) || orders.find((o) => o.id === focusOrderId) || orders[0] || null
+  const orderId = order?.id
   const reasons = config?.cancel_reasons || DEFAULT_CANCEL_REASONS
 
-  async function run(action, body = {}) {
-    if (!order || busy) return
+  // Open follow-up and payment screenshots for this order.
+  const loadExtras = useCallback(async () => {
+    if (!orderId) { setFollowup(null); setShots([]); return }
+    const [{ data: fu }, { data: ss }] = await Promise.all([
+      supabase.from('followups').select('*').eq('order_id', orderId).is('done_at', null).order('due_at').limit(1),
+      supabase.from('payment_screenshots').select('*').eq('order_id', orderId).order('created_at'),
+    ])
+    setFollowup((fu || [])[0] || null)
+    setShots(ss || [])
+  }, [orderId])
+
+  useEffect(() => { loadExtras().catch(() => {}) }, [loadExtras, order?.updated_at])
+
+  async function run(action, body = {}, { success } = {}) {
+    if (!order || busy) return false
     setBusy(true)
     setError(null)
+    setNotice(null)
     try {
       const res = await orderAction(order.id, action, body)
       if (res.order) onOrderUpdated?.(res.order)
       if (res.warning) setError(res.warning)
-      setCancelling(false)
+      else if (success) setNotice(success)
+      setPanel(null)
+      loadExtras().catch(() => {})
+      return true
     } catch (err) {
+      const data = err?.response?.data
+      if (data?.order) onOrderUpdated?.(data.order)
       setError(errorText(err))
+      return false
     } finally {
       setBusy(false)
     }
@@ -61,9 +115,12 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
   }
 
   const address = order?.shipping_address || conversation.shipping_address || {}
-  const addressLines = [address.address1, address.address2, [address.city, address.province].filter(Boolean).join(', ')].filter(Boolean)
+  const addressLines = formatAddressLines(address)
   const flags = (order?.flags || []).filter((f) => SHOWN_FLAGS.includes(f))
   const isBank = order?.payment_method === 'bank'
+  const bankUnpaid = isBank && order?.payment_status !== 'paid'
+  const open = order && ['pending', 'confirmed'].includes(order.stage)
+  const discount = Number(config?.bank_deposit_discount || 0)
 
   async function copyAddress() {
     try {
@@ -83,6 +140,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             <>
               <span className="op-number">{order.order_number}</span>
               <span className={`op-stage op-stage-${order.stage}`}>{STAGE_LABELS[order.stage]}</span>
+              {order.ready && <span className="op-stage op-stage-ready">READY</span>}
             </>
           ) : <span>Order</span>}
         </div>
@@ -94,7 +152,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             disabled={busy}
             title="Mark as important — revisit this order"
           >
-            {(order.flags || []).includes('important') ? '★ Important' : '☆ Important'}
+            {(order.flags || []).includes('important') ? '★' : '☆'}
           </button>
         )}
         {onClose && <button type="button" className="op-close" onClick={onClose} aria-label="Close">×</button>}
@@ -107,73 +165,204 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             <button type="button" onClick={() => setError(null)} aria-label="Dismiss">×</button>
           </div>
         )}
+        {notice && (
+          <div className="op-banner is-ok" role="status">
+            <span>{notice}</span>
+            <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">×</button>
+          </div>
+        )}
 
         {!order ? (
           <div className="op-empty">No order linked to this chat.</div>
         ) : (
           <>
+            <div className="op-next">{nextStep(order, followup, isAdmin)}</div>
+
             {flags.length > 0 && (
               <div className="op-flags">
-                {flags.map((f) => <span key={f} className={`op-flag op-flag-${f}`}>⚠ {FLAG_LABELS[f]}</span>)}
+                {flags.map((f) => <span key={f} className={`op-flag op-flag-${f}`}>⚠ {FLAG_LABELS[f] || f}</span>)}
               </div>
             )}
 
             <div className="op-summary">
               <div className="op-items">{order.items_text}</div>
               <div className="op-meta">
-                <strong>Rs. {Math.round(order.total || 0).toLocaleString('en-PK')}</strong>
+                <strong>{money(order.total)}</strong>
                 <span>· {isBank ? 'Bank deposit' : 'COD'}</span>
                 <span>· {formatPkt(order.order_created_at)}</span>
               </div>
               {order.stage === 'cancelled' && order.cancel_reason && <div className="op-reason">Reason: {order.cancel_reason}</div>}
+              {(order.call_attempts > 0 || followup) && (
+                <div className="op-muted op-attempts">
+                  {order.call_attempts > 0 && `${order.call_attempts} call${order.call_attempts === 1 ? '' : 's'}`}
+                  {order.last_call_outcome && ` · last: ${(config?.call_outcomes || {})[order.last_call_outcome] || order.last_call_outcome}`}
+                  {followup && ` · next: ${formatPkt(followup.due_at)}`}
+                </div>
+              )}
             </div>
 
+            {/* Address */}
             <div className="op-address">
-              {addressLines.map((l, i) => <div key={i}>{l}</div>)}
-              <div className="op-address-foot">
-                <span className="op-muted">Delivery {deliveryDays(order.city || address.city, config)} days</span>
-                <button type="button" className="op-link" onClick={copyAddress}>{copied ? 'Copied' : 'Copy'}</button>
-              </div>
+              {panel === 'address' ? (
+                <AddressEditor order={order} address={address} busy={busy}
+                  onCancel={() => setPanel(null)}
+                  onSave={(fields) => run('edit_address', fields, { success: config?.shopify_connected ? 'Address saved in Shopify.' : 'Address saved.' })} />
+              ) : (
+                <>
+                  {addressLines.length ? addressLines.map((l, i) => <div key={i}>{l}</div>) : <div className="op-muted">No address</div>}
+                  <div className="op-address-foot">
+                    <span className="op-muted">
+                      {order.address_updated_by
+                        ? `Updated by ${order.address_updated_by} · ${formatPkt(order.address_updated_at)}`
+                        : `Delivery ${deliveryDays(order.city || address.city, config)} days`}
+                    </span>
+                    <span>
+                      <button type="button" className="op-link" onClick={copyAddress}>{copied ? 'Copied' : 'Copy'}</button>
+                      {open && <button type="button" className="op-link" onClick={() => setPanel('address')}>Edit</button>}
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
 
-            {/* The buttons that matter for this order's status */}
+            {/* Contact */}
             <div className="op-actions">
               <a className="op-btn op-btn-call" href={`tel:${phoneForDialing(conversation.phone)}`}>📞 Call</a>
               <a className="op-btn op-btn-wa" href={whatsappLink(conversation.phone)} target="_blank" rel="noreferrer"
-                title="Open in your other WhatsApp — free follow-up">💬 WhatsApp</a>
-              {order.stage === 'pending' && (isBank ? (
-                <button type="button" className="op-btn op-btn-primary" disabled={busy} onClick={() => run('mark_paid', { notify: true })}>✓ Mark paid</button>
-              ) : (
-                <button type="button" className="op-btn op-btn-primary" disabled={busy} onClick={() => run('confirm')}>✓ Confirm</button>
-              ))}
-              {['pending', 'confirmed'].includes(order.stage) && (
-                <button type="button" className="op-btn op-btn-danger" disabled={busy} onClick={() => setCancelling((v) => !v)}>Cancel</button>
-              )}
-              {order.stage === 'shipped' && (
-                <>
-                  {order.tracking_number && (
-                    <a className="op-btn" href={`https://postex.pk/tracking?cn=${encodeURIComponent(order.tracking_number)}`} target="_blank" rel="noreferrer">Track</a>
-                  )}
-                  <button type="button" className="op-btn op-btn-danger" disabled={busy}
-                    title="Customer refused / parcel came back. Their next order will ask for advance."
-                    onClick={() => window.confirm(`Mark ${order.order_number} as returned? Their next order will be flagged "Refused before".`) && run('returned')}>
-                    Returned
-                  </button>
-                </>
-              )}
-              {['cancelled', 'returned'].includes(order.stage) && (
-                <button type="button" className="op-btn" disabled={busy} onClick={() => run('reopen')}>Reopen</button>
-              )}
+                title="Open in WhatsApp Business">💬 WhatsApp</a>
             </div>
-            {cancelling && (
+
+            {/* Main actions for the order's state */}
+            {open && !bankUnpaid && !order.ready && (
+              <section className="op-section">
+                <div className="op-section-head"><h4>{order.stage === 'confirmed' ? 'Confirmed' : 'Call result'}</h4></div>
+                <div className="op-outcomes">
+                  {order.stage === 'confirmed' ? (
+                    <button type="button" className="op-btn op-btn-primary op-btn-wide" disabled={busy}
+                      onClick={() => run('mark_ready', {}, { success: 'Marked READY.' })}>✓ Address OK — Mark READY</button>
+                  ) : (
+                    <>
+                      <button type="button" className="op-btn op-btn-primary op-btn-wide" disabled={busy}
+                        onClick={() => run('call', { outcome: 'confirmed_ready' }, { success: 'Confirmed and READY.' })}>✓ Confirmed + address OK → READY</button>
+                      <button type="button" className="op-outcome op-tone-good" disabled={busy}
+                        onClick={() => run('call', { outcome: 'confirmed' }, { success: 'Confirmed. Check the address, then mark READY.' })}>Confirmed (fix address next)</button>
+                    </>
+                  )}
+                  <CallMissButtons busy={busy} run={run} setPanel={setPanel} />
+                </div>
+              </section>
+            )}
+
+            {open && order.ready && (
+              <section className="op-section">
+                <div className="op-ready-box">
+                  <strong>READY in Shopify</strong>
+                  <span className="op-muted">by {order.ready_by || '—'} · {formatPkt(order.ready_at)}</span>
+                </div>
+                <div className="op-outcomes">
+                  <button type="button" className="op-outcome op-tone-warn" disabled={busy}
+                    onClick={() => run('unready', {}, { success: 'READY removed.' })}>Remove READY</button>
+                </div>
+              </section>
+            )}
+
+            {/* Bank deposit */}
+            {isBank && order.stage !== 'cancelled' && (
+              <section className="op-section">
+                <div className="op-section-head"><h4>Bank deposit</h4>
+                  <span className={`op-chip op-pay-${order.payment_status}`}>{PAYMENT_LABELS[order.payment_status] || order.payment_status}</span>
+                </div>
+                {bankUnpaid && discount > 0 && (
+                  <div className="op-muted">Expected transfer: <strong>{money((order.total || 0) - discount)}</strong> (Rs {discount} bank discount)</div>
+                )}
+                {order.payment_verified_by && (
+                  <div className="op-muted">Verified by {order.payment_verified_by} · {formatPkt(order.payment_verified_at)}</div>
+                )}
+                <Screenshots shots={shots} />
+                {bankUnpaid && open && (
+                  <>
+                    {order.payment_status !== 'screenshot_received' && (
+                      <ScreenshotUpload orderId={order.id} disabled={busy} onUploaded={(res) => {
+                        if (res.order) onOrderUpdated?.(res.order)
+                        setNotice('Screenshot saved — now waiting for admin. Tell the customer it will be verified within 24 hours.')
+                        loadExtras().catch(() => {})
+                      }} onError={setError} />
+                    )}
+                    {order.payment_status !== 'screenshot_received' && (
+                      <div className="op-outcomes">
+                        <button type="button" className="op-outcome op-tone-good" disabled={busy}
+                          onClick={() => run('screenshot_in_chat', {}, { success: 'Marked “screenshot received”.' })}>Screenshot is in the chat</button>
+                        <button type="button" className="op-outcome op-tone-good" disabled={busy}
+                          onClick={() => run('call', { outcome: 'confirmed', note: 'Customer confirmed, will send payment' }, { success: 'Noted: customer will pay.' })}>Confirmed — will pay</button>
+                        <CallMissButtons busy={busy} run={run} setPanel={setPanel} />
+                        <button type="button" className="op-outcome" disabled={busy}
+                          onClick={() => run('switch_cod', {}, { success: 'Switched to COD (full price). Now confirm it.' })}>Switch to COD</button>
+                      </div>
+                    )}
+                    {isAdmin && (
+                      <div className="op-admin-row">
+                        <button type="button" className="op-btn op-btn-primary" disabled={busy} onClick={() => setConfirm({ kind: 'paid' })}>✓ Mark PAID…</button>
+                        <button type="button" className="op-btn op-btn-danger" disabled={busy} onClick={() => setConfirm({ kind: 'not_received' })}>Not received</button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
+
+            {/* Cancel / reopen / returned */}
+            {open && (
+              <div className="op-actions op-actions-quiet">
+                <button type="button" className="op-link op-link-danger" disabled={busy} onClick={() => setPanel(panel === 'cancel' ? null : 'cancel')}>Customer cancelled…</button>
+              </div>
+            )}
+            {order.stage === 'cancelled' && (
+              <section className="op-section">
+                <div className="op-outcomes">
+                  {order.cancel_review_needed && (
+                    <button type="button" className="op-btn op-btn-primary" disabled={busy} onClick={() => setPanel('checked')}>Cancellation checked…</button>
+                  )}
+                  <button type="button" className="op-outcome op-tone-good" disabled={busy}
+                    onClick={() => run('reopen', {}, { success: 'Reopened — confirm it with the customer.' })}>Customer wants it — reopen</button>
+                </div>
+              </section>
+            )}
+            {order.stage === 'shipped' && (
+              <div className="op-actions">
+                {order.tracking_number && (
+                  <a className="op-btn" href={`https://postex.pk/tracking?cn=${encodeURIComponent(order.tracking_number)}`} target="_blank" rel="noreferrer">Track parcel</a>
+                )}
+                <button type="button" className="op-btn op-btn-danger" disabled={busy} onClick={() => setConfirm({ kind: 'returned' })}>Returned</button>
+              </div>
+            )}
+
+            {panel === 'cancel' && (
               <div className="op-cancel">
-                <span className="op-muted">Why is it cancelled?</span>
+                <span className="op-muted">Why did the customer cancel?</span>
                 <div className="op-chips">
                   {reasons.map((r) => (
-                    <button key={r} type="button" className="op-chip-btn" disabled={busy} onClick={() => run('cancel', { reason: r })}>{r}</button>
+                    <button key={r} type="button" className="op-chip-btn" disabled={busy}
+                      onClick={() => run('cancel', { reason: r }, { success: `Cancelled (${r}).` })}>{r}</button>
                   ))}
                 </div>
               </div>
+            )}
+            {panel === 'checked' && (
+              <div className="op-cancel">
+                <span className="op-muted">Reason the customer gave:</span>
+                <div className="op-chips">
+                  {reasons.map((r) => (
+                    <button key={r} type="button" className="op-chip-btn" disabled={busy}
+                      onClick={() => run('cancel_checked', { reason: r }, { success: 'Cancellation checked.' })}>{r}</button>
+                  ))}
+                  <button type="button" className="op-chip-btn" disabled={busy}
+                    onClick={() => run('cancel_checked', {}, { success: 'Cancellation checked.' })}>No reason given</button>
+                </div>
+              </div>
+            )}
+            {panel === 'callback' && (
+              <CallbackPicker busy={busy} onCancel={() => setPanel(null)}
+                onPick={(iso) => run('call', { outcome: 'call_back', callback_at: iso }, { success: 'Call-back scheduled.' })} />
             )}
           </>
         )}
@@ -206,7 +395,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
 
         {orders.length > 1 && (
           <section className="op-notes">
-            <h4>Previous orders</h4>
+            <h4>Other orders from this customer</h4>
             {orders.map((o) => (
               <button key={o.id} type="button" className={`op-history ${o.id === order?.id ? 'is-current' : ''}`} onClick={() => setActiveId(o.id)}>
                 <span>{o.order_number}</span>
@@ -217,6 +406,153 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
           </section>
         )}
       </div>
+
+      {confirm?.kind === 'paid' && order && (
+        <ConfirmDialog title={`Mark ${order.order_number} as PAID?`} confirmLabel="Yes, mark paid" busy={busy}
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => { if (await run('mark_paid', {}, { success: 'Marked PAID and READY in Shopify.' })) setConfirm(null) }}>
+          <p><strong>{order.customer_name || conversation.customer_name}</strong> · {money(order.total)}{discount > 0 && ` (expected transfer ${money((order.total || 0) - discount)})`}</p>
+          <p>Only confirm after you've seen this money in the bank account. The order will be marked <strong>paid in Shopify</strong>, get the <strong>READY</strong> tag, and ship with <strong>COD Rs 0</strong>.</p>
+          {addressLines.length > 0 && <p>Address: {addressLines.join(', ')}</p>}
+        </ConfirmDialog>
+      )}
+      {confirm?.kind === 'not_received' && order && (
+        <ConfirmDialog title="Payment not received?" confirmLabel="Not received" danger busy={busy}
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => { if (await run('payment_not_received', {}, { success: 'Sent back to the handler.' })) setConfirm(null) }}>
+          <p>{order.order_number} goes back to the handler's Bank list to tell the customer and offer COD.</p>
+        </ConfirmDialog>
+      )}
+      {confirm?.kind === 'returned' && order && (
+        <ConfirmDialog title={`Mark ${order.order_number} as returned?`} confirmLabel="Mark returned" danger busy={busy}
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => { if (await run('returned')) setConfirm(null) }}>
+          <p>The customer refused it or it came back. Their next order will be flagged "Refused before".</p>
+        </ConfirmDialog>
+      )}
     </aside>
+  )
+}
+
+function CallMissButtons({ busy, run, setPanel }) {
+  return (
+    <>
+      <button type="button" className="op-outcome op-tone-warn" disabled={busy}
+        onClick={() => run('call', { outcome: 'no_answer' }, { success: 'Added to follow-ups. Send a WhatsApp Business message too.' })}>📵 Didn't pick up</button>
+      <button type="button" className="op-outcome op-tone-neutral" disabled={busy} onClick={() => setPanel('callback')}>Call back at…</button>
+      <button type="button" className="op-outcome op-tone-bad" disabled={busy}
+        onClick={() => run('call', { outcome: 'wrong_number' }, { success: 'Marked wrong number.' })}>Wrong number</button>
+    </>
+  )
+}
+
+function AddressEditor({ order, address, busy, onSave, onCancel }) {
+  const [line, setLine] = useState([address.address1, address.address2].filter(Boolean).join(', '))
+  const [city, setCity] = useState(address.city || order.city || '')
+  const canSave = line.trim().length > 0 && city.trim().length > 0
+  return (
+    <form className="op-form" onSubmit={(e) => { e.preventDefault(); if (canSave) onSave({ address1: line.trim(), address2: '', city: city.trim() }) }}>
+      <label className="op-label" htmlFor="ae-line">Full address (house, street, area, landmark)</label>
+      <textarea id="ae-line" rows={3} value={line} onChange={(e) => setLine(e.target.value)} autoFocus />
+      <label className="op-label" htmlFor="ae-city">City</label>
+      <input id="ae-city" value={city} onChange={(e) => setCity(e.target.value)} />
+      <div className="op-form-actions">
+        <button type="button" className="op-btn" onClick={onCancel} disabled={busy}>Cancel</button>
+        <button type="submit" className="op-btn op-btn-primary" disabled={busy || !canSave}>{busy ? 'Saving…' : 'Save address'}</button>
+      </div>
+      <div className="op-hint">Saved to the Shopify order too, so the PostEx label has it.</div>
+    </form>
+  )
+}
+
+function CallbackPicker({ busy, onPick, onCancel }) {
+  const [value, setValue] = useState(() => isoToPktLocalInput(new Date(Date.now() + 2 * 3600000)))
+  return (
+    <form className="op-form" onSubmit={(e) => { e.preventDefault(); onPick(pktLocalInputToISO(value)) }}>
+      <label className="op-label" htmlFor="cb-when">Call back at (Pakistan time)</label>
+      <input id="cb-when" type="datetime-local" value={value} onChange={(e) => setValue(e.target.value)} />
+      <div className="op-form-actions">
+        <button type="button" className="op-btn" onClick={onCancel} disabled={busy}>Cancel</button>
+        <button type="submit" className="op-btn op-btn-primary" disabled={busy || !value}>Schedule</button>
+      </div>
+    </form>
+  )
+}
+
+function Screenshots({ shots }) {
+  const [urls, setUrls] = useState({})
+  useEffect(() => {
+    let cancelled = false
+    shots.forEach((s) => {
+      signedUrl('payment-proofs', s.storage_path)
+        .then((u) => { if (!cancelled) setUrls((prev) => ({ ...prev, [s.id]: u })) })
+        .catch(() => {})
+    })
+    return () => { cancelled = true }
+  }, [shots])
+  if (!shots.length) return null
+  return (
+    <div className="op-shots">
+      {shots.map((s) => (
+        <a key={s.id} href={urls[s.id]} target="_blank" rel="noreferrer" className="op-shot" title={`Uploaded by ${s.uploaded_by_name || '—'} · ${formatPkt(s.created_at)}`}>
+          {s.mime_type === 'application/pdf' ? <span>📄 PDF</span> : urls[s.id] ? <img src={urls[s.id]} alt="Payment screenshot" /> : <span>…</span>}
+        </a>
+      ))}
+    </div>
+  )
+}
+
+// Choose a file or paste a copied image (Ctrl+V) from WhatsApp Business.
+function ScreenshotUpload({ orderId, disabled, onUploaded, onError }) {
+  const [file, setFile] = useState(null)
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const inputRef = useRef(null)
+
+  useEffect(() => {
+    if (!file || !file.type.startsWith('image/')) { setPreview(null); return undefined }
+    const url = URL.createObjectURL(file)
+    setPreview(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
+
+  function onPaste(e) {
+    const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'))
+    if (item) {
+      const blob = item.getAsFile()
+      if (blob) setFile(new File([blob], `screenshot-${Date.now()}.png`, { type: blob.type || 'image/png' }))
+      e.preventDefault()
+    }
+  }
+
+  async function upload() {
+    if (!file || busy) return
+    setBusy(true)
+    try {
+      const res = await uploadPaymentScreenshot(orderId, file)
+      setFile(null)
+      onUploaded(res)
+    } catch (err) {
+      onError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="op-upload" tabIndex={0} onPaste={onPaste} role="group" aria-label="Payment screenshot">
+      {preview ? <img src={preview} alt="Screenshot to upload" className="op-upload-preview" /> : (
+        <div className="op-upload-hint">Got the screenshot on WhatsApp Business? <strong>Click here and press Ctrl+V</strong>, or choose the file.</div>
+      )}
+      {file && !preview && <div className="op-muted">{file.name}</div>}
+      <div className="op-form-actions">
+        <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp,application/pdf" hidden
+          onChange={(e) => setFile(e.target.files?.[0] || null)} />
+        <button type="button" className="op-btn" onClick={() => inputRef.current?.click()} disabled={disabled || busy}>Choose file</button>
+        <button type="button" className="op-btn op-btn-primary" onClick={upload} disabled={disabled || busy || !file}>
+          {busy ? 'Uploading…' : 'Upload → Screenshot received'}
+        </button>
+      </div>
+    </div>
   )
 }

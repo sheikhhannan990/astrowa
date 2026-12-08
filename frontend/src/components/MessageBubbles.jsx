@@ -1,5 +1,30 @@
-import { Fragment } from 'react'
+import { Fragment, useEffect, useState } from 'react'
+import { signedUrl, storagePathFromPublicUrl } from '../utils/supabaseClient'
 import './MessageBubbles.css'
+
+// Media is stored in Supabase Storage. Load it through a short-lived signed
+// link so pictures keep working once the bucket is private; fall back to
+// the stored link if signing isn't possible.
+function useMediaUrl(url) {
+  const [resolved, setResolved] = useState(null)
+  useEffect(() => {
+    let cancelled = false
+    const parts = storagePathFromPublicUrl(url)
+    if (!url || !parts) { setResolved(url || null); return undefined }
+    setResolved(null)
+    signedUrl(parts[0], parts[1])
+      .then((u) => { if (!cancelled) setResolved(u) })
+      .catch(() => { if (!cancelled) setResolved(url) })
+    return () => { cancelled = true }
+  }, [url])
+  return resolved
+}
+
+function MessageBody({ message }) {
+  const url = useMediaUrl(message.media_url)
+  if (message.media_url && !url) return <div className="mb-media mb-media-loading">Loading…</div>
+  return renderMessageBody(message, url)
+}
 
 function formatTime(dateString) {
   if (!dateString) return ''
@@ -138,7 +163,7 @@ function realCaption(body) {
   return placeholders.includes(trimmed) ? '' : trimmed
 }
 
-function renderMessageBody(message) {
+function renderMessageBody(message, resolvedUrl) {
   // Reactions get a big-emoji rendering so they read as a reaction, not a text.
   if (message.type === 'reaction') {
     return (
@@ -149,7 +174,7 @@ function renderMessageBody(message) {
     )
   }
 
-  const url = message.media_url
+  const url = resolvedUrl || message.media_url
   const mime = (message.media_mime_type || '').toLowerCase()
 
   if (url) {
@@ -234,7 +259,7 @@ export default function MessageBubbles({ messages }) {
                   </div>
                 )}
 
-                {renderMessageBody(message)}
+                <MessageBody message={message} />
 
                 <div className="mb-meta">
                   {isOutgoing && message.sent_by_name && (

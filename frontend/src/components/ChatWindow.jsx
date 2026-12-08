@@ -3,7 +3,7 @@ import { supabase } from '../utils/supabaseClient'
 import MessageBubbles from './MessageBubbles'
 import ReplyInput from './ReplyInput'
 import OrderPanel from './OrderPanel'
-import { orderAction, errorText } from '../utils/api'
+import { orderAction, errorText, markConversationRead } from '../utils/api'
 import { STAGE_LABELS, formatPkt } from '../utils/workflow'
 import './ChatWindow.css'
 
@@ -162,13 +162,7 @@ export default function ChatWindow({
     if (!conversation?.unread_count || conversation.unread_count === 0) return
 
     try {
-      const { error: err } = await supabase
-        .from('conversations')
-        .update({ unread_count: 0 })
-        .eq('id', conversation.id)
-
-      if (err) throw err
-
+      await markConversationRead(conversation.id)
       onConversationUpdate?.(conversation.id)
     } catch (err) {
       console.error('Failed to mark conversation as read:', err)
@@ -185,7 +179,7 @@ export default function ChatWindow({
   async function runOrderAction(action) {
     if (!currentOrder) return
     try {
-      const res = await orderAction(currentOrder.id, action, action === 'mark_paid' ? { notify: true } : {})
+      const res = await orderAction(currentOrder.id, action, {})
       if (res.order) onOrderUpdated?.(res.order)
       if (res.warning) alert(res.warning)
     } catch (err) {
