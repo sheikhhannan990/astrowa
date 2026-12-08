@@ -4,7 +4,7 @@ import { orderAction, importShopifyOrders, errorText } from '../utils/api'
 import OrderChatPane from '../components/OrderChatPane'
 import ConfirmDialog from '../components/ConfirmDialog'
 import {
-  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, workQueue,
+  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, workQueue, isOldForWork, ACTIVE_DAYS,
 } from '../utils/workflow'
 import './views.css'
 import './work.css'
@@ -101,10 +101,12 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
       notbooked: { label: 'READY but not booked (24h+)', hint: 'Check Shopify booking', orders: [] },
       shopify: { label: 'Shopify not updated', hint: 'A READY tag change failed — fix in Shopify', orders: [] },
       unreachable: { label: 'Unreachable', hint: 'Decide: cancel or keep', orders: [] },
+      old: { label: `Older open orders (${ACTIVE_DAYS}+ days)`, hint: 'Hidden from My work. Cancel the dead ones, or mark READY if they still need booking', orders: [] },
     }
     for (const o of openOrders) {
       const f = followupsByOrder.get(o.id)
       const q = workQueue(o, f, now)
+      if (isOldForWork(o, q, now)) { groups.old.orders.push(o); continue }
       if ((o.flags || []).includes('shopify_sync_failed')) groups.shopify.orders.push(o)
       if (q === 'unreachable') groups.unreachable.orders.push(o)
       if (q === 'due' && older(f?.due_at, 2 * 3600000)) groups.overdue.orders.push(o)

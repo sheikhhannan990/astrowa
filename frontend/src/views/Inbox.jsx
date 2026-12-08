@@ -37,7 +37,7 @@ export default function Inbox({
   // 'confirmed' = customer has acted (tapped Confirm) or merchant has marked
   //               bank deposit as paid — i.e. ready for the merchant to ship
   const isPending = (c) =>
-    c.last_template === 'confirmation' || c.last_template === 'bank_pending'
+    c.last_template === 'confirmation' || c.last_template === 'bank_pending' || c.last_template === 'screenshot_received'
   const isConfirmed = (c) =>
     c.last_template === 'confirmed' || c.last_template === 'paid'
   // Bank deposit orders, paid or not — a cross-cutting view over the same
@@ -45,7 +45,7 @@ export default function Inbox({
   // Confirmed ('paid'), so this doesn't change those counts, just adds a
   // dedicated way to see all bank-deposit orders in one place.
   const isBankDeposit = (c) =>
-    c.last_template === 'bank_pending' || c.last_template === 'paid'
+    c.last_template === 'bank_pending' || c.last_template === 'screenshot_received' || c.last_template === 'paid'
 
   // Counts driven by the unfiltered list so the pill badges always reflect
   // reality even when the user is mid-search.

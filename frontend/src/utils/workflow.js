@@ -205,7 +205,7 @@ export function suggestReplies({ lastIncoming, order, conversation, quickReplies
   const stage = order?.stage
   const flags = order?.flags || []
   const open = !order || stage === 'pending'
-  const isBank = order?.payment_method === 'bank' || conversation?.last_template === 'bank_pending'
+  const isBank = order?.payment_method === 'bank' || ['bank_pending', 'screenshot_received'].includes(conversation?.last_template)
   const topic = lastIncoming?.type === 'text' ? topicOf(lastIncoming.body) : null
   const sentPicture = lastIncoming && ['image', 'document'].includes(lastIncoming.type)
 
@@ -238,17 +238,28 @@ export const PAYMENT_LABELS = {
 // Orders older than this sit in a collapsed "Older" group inside each list.
 export const OLD_AFTER_DAYS = 7
 
+// New-order lists in My work only show the last few days, so leftovers from
+// before the handler started (or long-dead orders) don't flood his day. Older
+// open orders are listed for admins instead and can still be found by search.
+export const ACTIVE_DAYS = 3
+export const WINDOWED_QUEUES = ['check', 'notwa', 'pending', 'bank']
+export function isOldForWork(order, queue, now = Date.now()) {
+  return WINDOWED_QUEUES.includes(queue) && ageDays(order.order_created_at, now) > ACTIVE_DAYS
+}
+
+// group: 'todo' = the handler works these, in this order; 'waiting' = nothing
+// for him to do right now (booking, admin, later calls).
 export const QUEUES = [
-  { id: 'check', label: 'Confirmed — check address', hint: 'Address complete → Mark READY. Not complete → call and update it', tone: 'good', step: 1 },
-  { id: 'cancelled', label: 'Cancelled — check', hint: 'Tapped Cancel by mistake? Reopen. Otherwise ask the reason', tone: 'bad', step: 2 },
-  { id: 'notwa', label: 'Not on WhatsApp', hint: 'Call to confirm the order and the address', tone: 'warn', step: 3 },
-  { id: 'pending', label: 'Pending — not confirmed', hint: 'Call to confirm (and check the address)', tone: 'warn', step: 4 },
-  { id: 'bank', label: 'Bank pending', hint: 'Ask for the payment — or offer COD', tone: 'bank', step: 5 },
-  { id: 'ready', label: 'Ready to book', hint: 'Book these in Shopify → “Ready to book” view, then send the labels', tone: 'ready', step: 6 },
-  { id: 'due', label: 'Follow-ups due', hint: "Customers who didn't pick up — call again", tone: 'bad', step: 7 },
-  { id: 'unreachable', label: 'Unreachable', hint: 'Every call missed — mark cancelled (Unreachable) or keep trying', tone: 'bad', step: 8 },
-  { id: 'waiting_admin', label: 'Waiting for admin', hint: 'Payment screenshot sent — admin will verify', tone: 'muted' },
-  { id: 'scheduled', label: 'Follow-ups later', hint: 'Not due yet', tone: 'muted' },
+  { id: 'check', label: 'Check address', hint: 'Customer confirmed. Address complete → Mark READY. Not complete → call and fix it.', tone: 'good', group: 'todo' },
+  { id: 'cancelled', label: 'Cancellations', hint: 'Customer cancelled. Mistake? Reopen it. Otherwise ask the reason.', tone: 'bad', group: 'todo' },
+  { id: 'notwa', label: 'Not on WhatsApp', hint: 'Call to confirm the order and the address.', tone: 'warn', group: 'todo' },
+  { id: 'pending', label: 'Not confirmed yet', hint: 'No reply to the confirmation message. Call to confirm.', tone: 'warn', group: 'todo' },
+  { id: 'bank', label: 'Bank pending', hint: 'Ask for the payment screenshot, or offer COD.', tone: 'bank', group: 'todo' },
+  { id: 'due', label: 'Calls due', hint: "Customers who didn't pick up earlier. Call again.", tone: 'bad', group: 'todo' },
+  { id: 'unreachable', label: "Couldn't reach", hint: 'Every call missed. Cancel as Unreachable, or try once more.', tone: 'bad', group: 'todo' },
+  { id: 'ready', label: 'Ready to book', hint: 'Book in Shopify → "Ready to book" view, then send the labels.', tone: 'ready', group: 'waiting' },
+  { id: 'waiting_admin', label: 'Screenshot received', hint: 'Payment screenshot received. Admin will verify and mark paid.', tone: 'bank', group: 'waiting' },
+  { id: 'scheduled', label: 'Calls later', hint: 'Follow-up calls that are not due yet.', tone: 'muted', group: 'waiting' },
 ]
 
 export function workQueue(order, followup, now = Date.now()) {

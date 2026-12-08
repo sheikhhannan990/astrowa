@@ -92,6 +92,8 @@ function statusTagFor(conversation) {
       return { label: 'Confirmed', className: 'cl-tag-confirmed', tag: 'confirmed' }
     case 'bank_pending':
       return { label: 'Bank Pending', className: 'cl-tag-bank-pending', tag: 'bank_pending' }
+    case 'screenshot_received':
+      return { label: 'Screenshot received', className: 'cl-tag-screenshot', tag: 'screenshot_received' }
     case 'confirmation':
       // A confirmation template was sent but the customer hasn't replied yet —
       // surface this as "Pending" (waiting on customer). Keep the original
@@ -108,6 +110,9 @@ function statusTagFor(conversation) {
 const STATUS_OPTIONS = [
   { tag: 'confirmation', label: 'Pending',      patch: { last_template: 'confirmation', is_cancelled: false } },
   { tag: 'bank_pending', label: 'Bank Pending', patch: { last_template: 'bank_pending', is_cancelled: false } },
+  // Bank chats only: the customer sent the payment screenshot (admin then verifies).
+  { tag: 'screenshot_received', label: 'Screenshot received', bankOnly: true,
+    patch: { last_template: 'screenshot_received', is_cancelled: false } },
   { tag: 'confirmed',    label: 'Confirmed',    patch: { last_template: 'confirmed',    is_cancelled: false } },
   { tag: 'paid',         label: 'Paid',         patch: { last_template: 'paid',         is_cancelled: false } },
   { tag: 'fulfilled',    label: 'Fulfilled',    patch: { last_template: 'fulfilled',    is_cancelled: false } },
@@ -118,6 +123,7 @@ function buildTagMenu(currentTag, isAdmin) {
   const statusItems = STATUS_OPTIONS
     // Marking paid is a payment verification: admins only (the server checks too).
     .filter((opt) => opt.tag !== currentTag && (isAdmin || opt.tag !== 'paid'))
+    .filter((opt) => !opt.bankOnly || currentTag === 'bank_pending')
     .map((opt) => ({ kind: 'status', label: `Mark as ${opt.label}`, patch: opt.patch }))
   // Destructive option (admins only) always at the bottom, visually separated.
   if (isAdmin) statusItems.push({ kind: 'delete', label: 'Delete conversation' })
