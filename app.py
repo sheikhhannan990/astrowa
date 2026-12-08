@@ -413,6 +413,7 @@ TEMPLATE_TAG_BANK_PENDING = "bank_pending"   # Bank deposit template sent, await
 TEMPLATE_TAG_CONFIRMED = "confirmed"         # Customer tapped Confirm Order
 TEMPLATE_TAG_PAID = "paid"                   # Merchant verified bank-deposit payment
 TEMPLATE_TAG_FULFILLED = "fulfilled"         # Order shipped
+TEMPLATE_TAG_SCREENSHOT = "screenshot_received"  # Bank: customer sent the payment screenshot, admin to verify
 
 # Tags the merchant is allowed to set manually from the UI. Webhook-driven
 # tags (confirmation / fulfilled / confirmed) are intentionally excluded so
@@ -423,6 +424,7 @@ _MANUALLY_SETTABLE_TAGS = {
     TEMPLATE_TAG_CONFIRMED,
     TEMPLATE_TAG_PAID,
     TEMPLATE_TAG_FULFILLED,
+    TEMPLATE_TAG_SCREENSHOT,
     None,  # allow clearing the tag
 }
 
@@ -2102,6 +2104,15 @@ def set_conversation_status(conversation_id, staff):
                 return jsonify({"success": False, "error": err}), 400
             conv = _conversation(conversation_id)
             return jsonify({"success": True, "conversation": conv}), 200
+        if new_tag == TEMPLATE_TAG_SCREENSHOT:
+            # Same as "Screenshot is in the chat" on the order: the order waits for an admin.
+            order = current_order_for_conversation(conversation_id)
+            if not order:
+                return jsonify({"success": False, "error": "No order linked to this chat."}), 400
+            ok, err = _screenshot_received(order, staff, "in chat")
+            if not ok:
+                return jsonify({"success": False, "error": err}), 400
+            return jsonify({"success": True, "conversation": _conversation(conversation_id)}), 200
         update["last_template"] = new_tag
         # Setting paid implicitly means the conversation is not cancelled.
         if new_tag == TEMPLATE_TAG_PAID:
@@ -2581,6 +2592,44 @@ def _mark_paid(order, staff, notify=False):
             warning = f"Marked paid, but the WhatsApp message failed: {result}"
     log_activity(staff, "payment", summary, conversation_id=conv_id, order_id=order["id"])
     return True, warning, order
+
+
+
+def _set_chat_tag(conv_id, tag, only_from=None):
+    """Set the chat's status tag; with only_from, only when the current tag is one of those."""
+    if not conv_id:
+        return
+    try:
+        if only_from is not None:
+            rows = supabase.table("conversations").select("last_template").eq("id", conv_id).limit(1).execute().data or []
+            if not rows or rows[0].get("last_template") not in only_from:
+                return
+        supabase.table("conversations").update({"last_template": tag, "updated_at": "now()"}).eq("id", conv_id).execute()
+    except Exception as e:
+        log.warning(f"chat tag update failed: {e}")
+
+
+def _screenshot_received(order, staff, how):
+    """Bank order: the customer's payment screenshot is in (chat or uploaded).
+    The order waits for an admin to verify; the chat shows "Screenshot received".
+    Returns (ok, error)."""
+    if order.get("payment_method") != "bank":
+        return False, "This is a COD order."
+    if order.get("payment_status") == "paid":
+        return False, "This order is already paid."
+    if order.get("stage") not in ("pending", "confirmed"):
+        return False, "This order is no longer open."
+    conv_id = order.get("conversation_id")
+    who = staff.get("name") or "Staff"
+    if order.get("payment_status") != "screenshot_received":
+        update_order(order["id"], {"payment_status": "screenshot_received"})
+        close_followups(order_id=order["id"], kinds=["call", "awaiting_customer"], by_name=who)
+        verb = "Uploaded payment screenshot" if how == "uploaded" else "Payment screenshot received (in chat)"
+        log_activity(staff, "payment", f"{verb} for {order['order_number']} — waiting for admin",
+                     conversation_id=conv_id, order_id=order["id"])
+    _set_chat_tag(conv_id, TEMPLATE_TAG_SCREENSHOT,
+                  only_from=(TEMPLATE_TAG_BANK_PENDING, TEMPLATE_TAG_CONFIRMATION, TEMPLATE_TAG_CONFIRMED, None))
+    return True, None
 
 
 def set_order_stage(order, stage, by_name, via=None, reason=None, sync_conversation=True, review=False):
@@ -3095,14 +3144,10 @@ def order_action(order_id, staff):
         log_activity(staff, "stage", f"Reopened {num} (back to pending)", conversation_id=conv_id, order_id=order_id)
 
     elif action == "screenshot_in_chat":
-        if order.get("payment_method") != "bank":
-            return fail("This is a COD order.")
-        if order.get("payment_status") in ("paid", "screenshot_received"):
-            return jsonify({"success": True, "order": order, "warning": None}), 200
-        order = update_order(order_id, {"payment_status": "screenshot_received"}) or order
-        close_followups(order_id=order_id, kinds=["call", "awaiting_customer"], by_name=who)
-        log_activity(staff, "payment", f"Payment screenshot received for {num} (in chat) — waiting for admin",
-                     conversation_id=conv_id, order_id=order_id)
+        ok, err = _screenshot_received(order, staff, "in chat")
+        if not ok:
+            return fail(err)
+        order = get_order(order_id) or order
 
     elif action == "switch_cod":
         if order.get("payment_method") != "bank":
@@ -3130,6 +3175,7 @@ def order_action(order_id, staff):
         if order.get("payment_method") != "bank" or order.get("payment_status") == "paid":
             return fail("There's no unverified bank payment on this order.")
         order = update_order(order_id, {"payment_status": "not_received"}) or order
+        _set_chat_tag(conv_id, TEMPLATE_TAG_BANK_PENDING, only_from=(TEMPLATE_TAG_SCREENSHOT,))
         create_followup(conv_id, order_id, "call", now_utc(), note="Payment not received — tell the customer, offer COD",
                         by_name=who, auto=True)
         note = (data.get("note") or "").strip()
@@ -3361,10 +3407,7 @@ def upload_payment_screenshot(order_id, staff):
         "uploaded_by_id": staff.get("user_id"),
         "uploaded_by_name": staff.get("name"),
     }).execute().data or [None])[0]
-    order = update_order(order_id, {"payment_status": "screenshot_received"}) or order
-    close_followups(order_id=order_id, kinds=["call", "awaiting_customer"], by_name=staff.get("name") or "Staff")
-    log_activity(staff, "payment", f"Uploaded payment screenshot for {order['order_number']} — waiting for admin",
-                 conversation_id=order.get("conversation_id"), order_id=order_id)
+    _screenshot_received(order, staff, "uploaded")
     return jsonify({"success": True, "order": get_order(order_id) or order, "screenshot": row}), 201
 
 
