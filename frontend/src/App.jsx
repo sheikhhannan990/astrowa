@@ -80,8 +80,17 @@ export default function App() {
   )
 }
 
+// Logins are usernames (e.g. "hannan"). Supabase needs an email behind the
+// scenes, so a username maps to an internal address that never gets mail.
+// Must match LOGIN_DOMAIN in scripts/create_user.py.
+const LOGIN_DOMAIN = 'team.astrolamps.pk'
+function loginEmail(username) {
+  const u = username.trim().toLowerCase()
+  return u.includes('@') ? u : `${u}@${LOGIN_DOMAIN}`
+}
+
 function SignIn() {
-  const [email, setEmail] = useState('')
+  const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -91,9 +100,9 @@ function SignIn() {
     if (busy) return
     setBusy(true)
     setError(null)
-    const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password })
+    const { error: err } = await supabase.auth.signInWithPassword({ email: loginEmail(username), password })
     if (err) {
-      setError(err.message === 'Invalid login credentials' ? 'Wrong email or password.' : err.message)
+      setError(err.message === 'Invalid login credentials' ? 'Wrong username or password.' : err.message)
       setBusy(false)
     }
   }
@@ -105,17 +114,17 @@ function SignIn() {
           <span className="login-logo" aria-hidden>💡</span>
           <div>
             <h1>AstroLamps Inbox</h1>
-            <p>Sign in with your work email.</p>
+            <p>Sign in with your username.</p>
           </div>
         </div>
-        <label htmlFor="li-email">Email</label>
-        <input id="li-email" type="email" autoComplete="username" value={email}
-          onChange={(e) => setEmail(e.target.value)} required />
+        <label htmlFor="li-user">Username</label>
+        <input id="li-user" type="text" autoComplete="username" autoCapitalize="none" autoCorrect="off"
+          spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} required />
         <label htmlFor="li-pass">Password</label>
         <input id="li-pass" type="password" autoComplete="current-password" value={password}
           onChange={(e) => setPassword(e.target.value)} required />
         {error && <div className="login-error">{error}</div>}
-        <button type="submit" className="td-btn td-btn-primary login-submit" disabled={busy || !email || !password}>
+        <button type="submit" className="td-btn td-btn-primary login-submit" disabled={busy || !username.trim() || !password}>
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
       </form>

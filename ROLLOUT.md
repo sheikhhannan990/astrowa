@@ -12,13 +12,20 @@ was applied to Supabase. It only *added* columns/tables, so the current inbox is
 1. Supabase → **Authentication → Sign In / Providers → Email**: make sure Email is enabled.
 2. Same page: **turn OFF "Allow new users to sign up"**. Only you create logins.
 
-## 2. Shopify custom app (5 min)
-1. Shopify admin → **Settings → Apps and sales channels → Develop apps → Create an app** ("AstroLamps Inbox").
-2. **Configure Admin API scopes**: tick `read_orders` and `write_orders`. Save → **Install app**.
-3. Copy the **Admin API access token** (`shpat_…`, shown once).
-4. Shopify → **Settings → Notifications → Webhooks**: copy the key in "Your webhooks will be signed with …".
-5. In Shopify → Orders, create the saved view for booking: filter **Tagged with = READY** and
-   **Fulfillment status = Unfulfilled** → **Save as** "Ready to book".
+## 2. Shopify app (10 min)
+Since January 2026 Shopify no longer lets you make a custom app inside the store
+admin; apps are made in the **Dev Dashboard** and give a Client ID + Client secret.
+1. Sign in to https://dev.shopify.com/dashboard with the **store owner's** Shopify login
+   (the app must belong to the same Shopify account as the store).
+2. **Create app** → name it "AstroLamps Inbox" → start from the Dev Dashboard (no CLI).
+3. In the app's version settings, **Access scopes**: `read_orders`, `write_orders`.
+   App URL can be `https://astrolamps.pythonanywhere.com/`. **Release** the version.
+4. **Install** the app on the store (Home / Overview → Install app → pick AstroLamps → Install).
+5. App → **Settings**: copy the **Client ID** and **Client secret**.
+6. Shopify admin → **Settings → Notifications → Webhooks**: copy the key in
+   "Your webhooks will be signed with …" (this is SHOPIFY_WEBHOOK_SECRET).
+7. Shopify → Orders: filter **Tagged with = READY** and **Fulfillment status = Unfulfilled** →
+   **Save as** "Ready to book".
 
 ## 3. Backend (PythonAnywhere)
 1. Bash console:
@@ -32,9 +39,10 @@ was applied to Supabase. It only *added* columns/tables, so the current inbox is
    ```
    SUPABASE_ANON_KEY=...            # Supabase → Project Settings → API → anon public key
    AUTH_REQUIRED=false
-   SHOPIFY_STORE_DOMAIN=xxxx.myshopify.com
-   SHOPIFY_ADMIN_TOKEN=shpat_...
-   SHOPIFY_WEBHOOK_SECRET=...       # from step 2.4
+   SHOPIFY_STORE_DOMAIN=a6c7f6-f8.myshopify.com
+   SHOPIFY_CLIENT_ID=...            # from step 2.5
+   SHOPIFY_CLIENT_SECRET=...        # from step 2.5
+   SHOPIFY_WEBHOOK_SECRET=...       # from step 2.6
    META_APP_SECRET=...              # Meta app dashboard → App settings → Basic
    WEBHOOK_VERIFY_MODE=log
    ```
@@ -42,13 +50,16 @@ was applied to Supabase. It only *added* columns/tables, so the current inbox is
    The old inbox keeps working exactly as before.
 
 ## 4. Create the logins
-In the same Bash console (it asks for each password twice; min 10 characters):
+People sign in with a **username** (no email). Hannan (admin) and Ayyan (order
+handler) are already set up in the team list; just set their passwords. In a Bash
+console (it asks for the password twice; min 10 characters):
 ```bash
-python3 scripts/create_user.py arham@yourmail.com "Arham" admin
-python3 scripts/create_user.py hannan@yourmail.com "Hannan" admin
-python3 scripts/create_user.py astrolampsorders@gmail.com "Order Handler" agent
+cd ~/astrowa
+python3 scripts/create_user.py hannan
+python3 scripts/create_user.py ayyan
 ```
-Use exactly **"Hannan"** for your cofounder so his existing activity history stays linked.
+To add someone new later: `python3 scripts/create_user.py <username> "Name" admin|agent`.
+Run it again with the same username to reset a forgotten password.
 
 ## 5. Frontend (Netlify)
 Merge the pull request (or deploy the branch). Netlify builds it automatically.
@@ -80,7 +91,7 @@ Remove the **Cancel** permission (and keep Mark as paid / Edit orders / Refund o
 ---
 
 ### What changed for the order handler
-- Signs in with his own email; can't open the Admin page or do admin actions (checked on the server).
+- Signs in with his own username; can't open the Admin page or do admin actions (checked on the server).
 - **My work** page: his lists in the order of his day, each one regardless of order date.
 - READY is set by him (button), pushed to Shopify as the `READY` tag; removed automatically on
   cancel / didn't-pick-up / shipped.
