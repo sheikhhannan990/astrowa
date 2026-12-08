@@ -1,16 +1,31 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { supabase } from './utils/supabaseClient'
-import { getCurrentStaffId, setCurrentStaffId } from './utils/currentStaff'
-import { addTeamMember, errorText } from './utils/api'
+import { getMe, errorText } from './utils/api'
+import { StaffContext } from './utils/staffContext'
 import useWorkspaceData from './utils/useWorkspaceData'
 import Inbox from './views/Inbox'
 import Today from './views/Today'
+import Work from './views/Work'
+import Admin from './views/Admin'
 import './App.css'
 
-const NAV = [
-  { id: 'today', label: 'Orders', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11zM7 11h5v5H7z' },
-  { id: 'inbox', label: 'Inbox', icon: 'M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-2 12H6v-2h12v2zm0-3H6V9h12v2zm0-3H6V6h12v2z' },
-]
+const ICONS = {
+  work: 'M9 11l3 3L22 4l-1.41-1.41L12 11.17 10.41 9.59zM21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11v2H5v14h14v-7h2z',
+  today: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11zM7 11h5v5H7z',
+  inbox: 'M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-2 12H6v-2h12v2zm0-3H6V9h12v2zm0-3H6V6h12v2z',
+  admin: 'M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm4 10H8v-1c0-1.33 2.67-2 4-2s4 .67 4 2v1z',
+  signout: 'M10 17v-3H3v-4h7V7l5 5-5 5zm9-14H12v2h7v14h-7v2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z',
+}
+
+function navFor(role) {
+  const items = [
+    { id: 'work', label: 'My work' },
+    { id: 'today', label: 'Orders' },
+    { id: 'inbox', label: 'Inbox' },
+  ]
+  if (role === 'admin') items.unshift({ id: 'admin', label: 'Admin' })
+  return items
+}
 
 function Icon({ d }) {
   return (
@@ -21,91 +36,100 @@ function Icon({ d }) {
 }
 
 export default function App() {
-  const [team, setTeam] = useState(undefined) // undefined = loading
-  const [loadError, setLoadError] = useState(null)
-  const [staffId, setStaffId] = useState(getCurrentStaffId())
+  const [session, setSession] = useState(undefined) // undefined = loading
+  const [staff, setStaff] = useState(null)
+  const [staffError, setStaffError] = useState(null)
 
   useEffect(() => {
-    supabase
-      .from('staff')
-      .select('*')
-      .order('created_at')
-      .then(({ data, error }) => {
-        if (error) setLoadError(error.message)
-        setTeam(data || [])
-      })
-  }, [staffId])
+    supabase.auth.getSession().then(({ data }) => setSession(data.session || null))
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => setSession(s || null))
+    return () => sub.subscription.unsubscribe()
+  }, [])
 
-  const choose = (id) => {
-    setCurrentStaffId(id)
-    setStaffId(id)
+  const userId = session?.user?.id
+  useEffect(() => {
+    if (!userId) { setStaff(null); setStaffError(null); return }
+    let cancelled = false
+    setStaff(null)
+    setStaffError(null)
+    getMe()
+      .then((res) => { if (!cancelled) setStaff(res.staff) })
+      .catch((err) => { if (!cancelled) setStaffError(errorText(err, "Couldn't load your profile.")) })
+    return () => { cancelled = true }
+  }, [userId])
+
+  const signOut = useCallback(() => supabase.auth.signOut(), [])
+
+  if (session === undefined) return <div className="app-splash">Loading…</div>
+  if (!session) return <SignIn />
+  if (staffError) {
+    return (
+      <div className="login">
+        <div className="login-card">
+          <div className="login-error">{staffError}</div>
+          <button type="button" className="td-btn" onClick={signOut}>Sign out</button>
+        </div>
+      </div>
+    )
   }
-
-  if (team === undefined) return <div className="app-splash">Loading…</div>
-  const staff = team.find((m) => m.user_id === staffId && m.active)
-  if (!staff) return <WhoAreYou team={team.filter((m) => m.active)} onChoose={choose} error={loadError} />
-  return <Workspace key={staff.user_id} staff={staff} onSwitchUser={() => choose(null)} />
+  if (!staff) return <div className="app-splash">Loading…</div>
+  return (
+    <StaffContext.Provider value={staff}>
+      <Workspace key={staff.user_id} staff={staff} onSignOut={signOut} />
+    </StaffContext.Provider>
+  )
 }
 
-// One-time "who's using this device" — remembered in this browser so it's
-// never asked again. Not a password, just so actions are recorded under
-// the right name.
-function WhoAreYou({ team, onChoose, error }) {
-  const [name, setName] = useState('')
+function SignIn() {
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
-  const [addError, setAddError] = useState(null)
-  async function addMe(e) {
+  const [error, setError] = useState(null)
+
+  async function submit(e) {
     e.preventDefault()
-    if (!name.trim() || busy) return
+    if (busy) return
     setBusy(true)
-    try {
-      const res = await addTeamMember({ name: name.trim(), role: 'agent' })
-      onChoose(res.member.user_id)
-    } catch (err) {
-      setAddError(errorText(err))
+    setError(null)
+    const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password })
+    if (err) {
+      setError(err.message === 'Invalid login credentials' ? 'Wrong email or password.' : err.message)
       setBusy(false)
     }
   }
+
   return (
     <div className="login">
-      <div className="login-card">
+      <form className="login-card" onSubmit={submit}>
         <div className="login-brand">
           <span className="login-logo" aria-hidden>💡</span>
           <div>
-            <h1>Who's using this inbox?</h1>
-            <p>Pick your name once — this device will remember it.</p>
+            <h1>AstroLamps Inbox</h1>
+            <p>Sign in with your work email.</p>
           </div>
         </div>
-        {error && (
-          <div className="login-error">
-            Couldn't load the team list ({error}). Has the phase 1 SQL been run in Supabase?
-          </div>
-        )}
-        <div className="who-list">
-          {team.map((m) => (
-            <button key={m.user_id} type="button" className="who-btn" onClick={() => onChoose(m.user_id)}>
-              <span className="who-initial">{(m.name || '?')[0].toUpperCase()}</span>
-              <span className="who-name">{m.name}</span>
-              <span className="td-small">{m.role === 'admin' ? 'Admin' : 'Agent'}</span>
-            </button>
-          ))}
-        </div>
-        <form className="who-add" onSubmit={addMe}>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Not listed? Type your name" />
-          <button type="submit" className="td-btn td-btn-primary" disabled={busy || !name.trim()}>Add</button>
-        </form>
-        {addError && <div className="login-error">{addError}</div>}
-      </div>
+        <label htmlFor="li-email">Email</label>
+        <input id="li-email" type="email" autoComplete="username" value={email}
+          onChange={(e) => setEmail(e.target.value)} required />
+        <label htmlFor="li-pass">Password</label>
+        <input id="li-pass" type="password" autoComplete="current-password" value={password}
+          onChange={(e) => setPassword(e.target.value)} required />
+        {error && <div className="login-error">{error}</div>}
+        <button type="submit" className="td-btn td-btn-primary login-submit" disabled={busy || !email || !password}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
     </div>
   )
 }
 
-function Workspace({ staff, onSwitchUser }) {
+function Workspace({ staff, onSignOut }) {
   const data = useWorkspaceData()
-  const [view, setView] = useState('today')
+  const navItems = navFor(staff.role)
+  const [view, setView] = useState(staff.role === 'admin' ? 'admin' : 'work')
   const [selectedConversationId, setSelectedConversationId] = useState(null)
   const [focusOrderId, setFocusOrderId] = useState(null)
-  const [ordersChatOpen, setOrdersChatOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(false)
   const [isMobileView, setIsMobileView] = useState(typeof window !== 'undefined' && window.innerWidth < 900)
 
   useEffect(() => {
@@ -114,22 +138,22 @@ function Workspace({ staff, onSwitchUser }) {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-
-  const badges = { inbox: data.conversations.filter((c) => (c.unread_count || 0) > 0).length }
-  const navItems = NAV
+  const badges = {
+    inbox: data.conversations.filter((c) => (c.unread_count || 0) > 0).length,
+    work: data.dueCount,
+    admin: data.openOrders.filter((o) => o.payment_status === 'screenshot_received').length,
+  }
 
   let content
-  if (view === 'today') {
+  if (view === 'work') {
+    content = <Work data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
+  } else if (view === 'admin' && staff.role === 'admin') {
+    content = <Admin data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
+  } else if (view === 'today') {
     content = (
-      <Today
-        data={data}
-        onOrderUpdated={data.upsertOrder}
-        isMobileView={isMobileView}
-        onChatOpenChange={setOrdersChatOpen}
-      />
+      <Today data={data} onOrderUpdated={data.upsertOrder} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
     )
-  }
-  else {
+  } else {
     content = (
       <Inbox
         data={data}
@@ -142,8 +166,9 @@ function Workspace({ staff, onSwitchUser }) {
     )
   }
 
-  // On phones the chat takes the full screen; hide the tab bar there.
-  const hideTabs = isMobileView && ((view === 'inbox' && selectedConversationId) || (view === 'today' && ordersChatOpen))
+  // On phones an open chat takes the full screen; hide the tab bar there.
+  const hideTabs = isMobileView && ((view === 'inbox' && selectedConversationId) || (view !== 'inbox' && chatOpen))
+  const switchView = (id) => { setView(id); setChatOpen(false) }
 
   return (
     <div className="app">
@@ -151,17 +176,19 @@ function Workspace({ staff, onSwitchUser }) {
         {!isMobileView && (
           <nav className="ws-rail" aria-label="Main">
             {navItems.map((n) => (
-              <button key={n.id} type="button" className={`ws-nav ${view === n.id ? 'is-active' : ''}`} onClick={() => setView(n.id)} title={n.label}>
-                <Icon d={n.icon} />
+              <button key={n.id} type="button" className={`ws-nav ${view === n.id ? 'is-active' : ''}`} onClick={() => switchView(n.id)} title={n.label}>
+                <Icon d={ICONS[n.id]} />
                 <span>{n.label}</span>
                 {badges[n.id] > 0 && <span className="ws-badge">{badges[n.id]}</span>}
               </button>
             ))}
             <span className="ws-rail-spacer" />
-            <div className="ws-user" title={`${staff.name} (${staff.role})`}>{(staff.name || '?')[0].toUpperCase()}</div>
-            <button type="button" className="ws-nav ws-signout" onClick={onSwitchUser} title={`Using as ${staff.name} — switch user`}>
-              <Icon d="M10 17v-3H3v-4h7V7l5 5-5 5zm9-14H12v2h7v14h-7v2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z" />
-              <span>Switch</span>
+            <div className="ws-user" title={`${staff.name} (${staff.role === 'admin' ? 'Admin' : 'Order handler'})`}>
+              {(staff.name || '?')[0].toUpperCase()}
+            </div>
+            <button type="button" className="ws-nav ws-signout" onClick={onSignOut} title={`Signed in as ${staff.name} — sign out`}>
+              <Icon d={ICONS.signout} />
+              <span>Sign out</span>
             </button>
           </nav>
         )}
@@ -169,15 +196,15 @@ function Workspace({ staff, onSwitchUser }) {
         {isMobileView && !hideTabs && (
           <nav className="ws-tabs" aria-label="Main">
             {navItems.map((n) => (
-              <button key={n.id} type="button" className={`ws-tab ${view === n.id ? 'is-active' : ''}`} onClick={() => setView(n.id)}>
-                <Icon d={n.icon} />
+              <button key={n.id} type="button" className={`ws-tab ${view === n.id ? 'is-active' : ''}`} onClick={() => switchView(n.id)}>
+                <Icon d={ICONS[n.id]} />
                 <span>{n.label}</span>
                 {badges[n.id] > 0 && <span className="ws-badge">{badges[n.id]}</span>}
               </button>
             ))}
-            <button type="button" className="ws-tab" onClick={onSwitchUser}>
-              <Icon d="M10 17v-3H3v-4h7V7l5 5-5 5zm9-14H12v2h7v14h-7v2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z" />
-              <span>{staff.name}</span>
+            <button type="button" className="ws-tab" onClick={onSignOut}>
+              <Icon d={ICONS.signout} />
+              <span>Sign out</span>
             </button>
           </nav>
         )}

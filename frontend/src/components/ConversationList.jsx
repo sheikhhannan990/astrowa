@@ -116,7 +116,8 @@ const STATUS_OPTIONS = [
 
 function buildTagMenu(currentTag, isAdmin) {
   const statusItems = STATUS_OPTIONS
-    .filter((opt) => opt.tag !== currentTag)
+    // Marking paid is a payment verification: admins only (the server checks too).
+    .filter((opt) => opt.tag !== currentTag && (isAdmin || opt.tag !== 'paid'))
     .map((opt) => ({ kind: 'status', label: `Mark as ${opt.label}`, patch: opt.patch }))
   // Destructive option (admins only) always at the bottom, visually separated.
   if (isAdmin) statusItems.push({ kind: 'delete', label: 'Delete conversation' })

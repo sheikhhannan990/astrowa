@@ -1,0 +1,46 @@
+.cd-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 20, 26, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 16px;
+}
+
+.cd-box {
+  background: #fff;
+  border-radius: 12px;
+  width: 100%;
+  max-width: 440px;
+  padding: 20px 20px 16px;
+  box-shadow: 0 12px 40px rgba(11, 20, 26, 0.25);
+}
+
+.cd-box h3 {
+  font-size: 17px;
+  margin-bottom: 10px;
+  color: var(--wa-text-primary);
+}
+
+.cd-body {
+  color: var(--wa-text-secondary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.cd-body strong {
+  color: var(--wa-text-primary);
+}
+
+.cd-body p + p {
+  margin-top: 8px;
+}
+
+.cd-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}

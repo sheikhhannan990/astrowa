@@ -606,3 +606,132 @@
   color: #00664f;
   border-color: #bfe6d6;
 }
+
+/* ---------- Handler workflow (Dec 2026) ---------- */
+.op-next {
+  background: #f0f7ff;
+  border: 1px solid #cfe3fb;
+  color: #0d3c70;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 13.5px;
+  line-height: 1.4;
+  margin-bottom: 10px;
+}
+
+.op-attempts {
+  margin-top: 4px;
+  font-size: 12.5px;
+}
+
+.op-stage-ready {
+  background: #00a884;
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.op-btn-wide {
+  flex: 1 1 100%;
+  justify-content: center;
+  padding: 10px 12px;
+  font-weight: 600;
+}
+
+.op-ready-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: #e7f6ef;
+  border: 1px solid #bfe6d6;
+  color: #00664f;
+  border-radius: 8px;
+  padding: 9px 11px;
+  margin-bottom: 8px;
+}
+
+.op-pay-bank_pending { background: #ede7f6; color: #4527a0; }
+.op-pay-screenshot_received { background: #fff3c4; color: #8a6100; }
+.op-pay-paid { background: #e7f6ef; color: #00664f; }
+.op-pay-not_received { background: #fde7e7; color: #b71c1c; }
+
+.op-shots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.op-shot {
+  width: 84px;
+  height: 84px;
+  border-radius: 8px;
+  border: 1px solid var(--wa-panel-border);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--wa-panel-soft);
+  color: var(--wa-text-secondary);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.op-shot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.op-upload {
+  border: 1.5px dashed #b7c4cc;
+  border-radius: 10px;
+  padding: 10px;
+  margin: 8px 0;
+  outline: none;
+  background: #fafbfb;
+}
+
+.op-upload:focus {
+  border-color: var(--wa-accent);
+  background: #f2fbf8;
+}
+
+.op-upload-hint {
+  font-size: 13px;
+  color: var(--wa-text-secondary);
+  margin-bottom: 6px;
+}
+
+.op-upload-preview {
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 6px;
+  display: block;
+  margin-bottom: 6px;
+}
+
+.op-admin-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--wa-panel-border);
+}
+
+.op-actions-quiet {
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.op-link-danger {
+  color: #b71c1c;
+}
+
+.op-address-foot .op-link + .op-link {
+  margin-left: 10px;
+}
+
+.op-outcomes .op-btn-wide {
+  grid-column: 1 / -1;
+}

@@ -211,9 +211,9 @@ export function suggestReplies({ lastIncoming, order, conversation, quickReplies
 
   // Order still open: the checks you'd do before dispatching.
   if (open && flags.includes('refused_before')) add(findReply(quickReplies, /advance|refus/i), 'Refused before → ask PKR 200')
-  if (open && flags.includes('village_address')) add(findReply(quickReplies, /village/i))
-  if (open && flags.includes('address_incomplete')) add(findReply(quickReplies, /incomplete/i))
-  if (open && isBank && sentPicture) out.unshift({ id: 'paid', label: 'Mark paid & notify', action: 'mark_paid' })
+  if (open && isBank && sentPicture && order?.payment_status !== 'screenshot_received' && order?.payment_status !== 'paid') {
+    out.unshift({ id: 'shot', label: 'Screenshot received → admin', action: 'screenshot_in_chat' })
+  }
   if (open && isBank && topic === 'payment' && !sentPicture) add(findReply(quickReplies, /bank details/i))
 
   // Whatever the stage, answer what the customer asked.
@@ -224,4 +224,57 @@ export function suggestReplies({ lastIncoming, order, conversation, quickReplies
       `Your order has been dispatched. You can track it here: https://postex.pk/tracking?cn=${order.tracking_number}` })
   }
   return out.slice(0, 4)
+}
+
+// ---------- Work queues (the handler's day, in order) ----------
+
+export const PAYMENT_LABELS = {
+  bank_pending: 'Bank — waiting for payment',
+  screenshot_received: 'Screenshot received — admin to verify',
+  paid: 'Paid ✓',
+  not_received: 'Payment NOT received',
+}
+
+// Orders older than this sit in a collapsed "Older" group inside each list.
+export const OLD_AFTER_DAYS = 7
+
+export const QUEUES = [
+  { id: 'check', label: 'Confirmed — check address', hint: 'Address complete → Mark READY. Not complete → call and update it', tone: 'good', step: 1 },
+  { id: 'cancelled', label: 'Cancelled — check', hint: 'Tapped Cancel by mistake? Reopen. Otherwise ask the reason', tone: 'bad', step: 2 },
+  { id: 'notwa', label: 'Not on WhatsApp', hint: 'Call to confirm the order and the address', tone: 'warn', step: 3 },
+  { id: 'pending', label: 'Pending — not confirmed', hint: 'Call to confirm (and check the address)', tone: 'warn', step: 4 },
+  { id: 'bank', label: 'Bank pending', hint: 'Ask for the payment — or offer COD', tone: 'bank', step: 5 },
+  { id: 'ready', label: 'Ready to book', hint: 'Book these in Shopify → “Ready to book” view, then send the labels', tone: 'ready', step: 6 },
+  { id: 'due', label: 'Follow-ups due', hint: "Customers who didn't pick up — call again", tone: 'bad', step: 7 },
+  { id: 'unreachable', label: 'Unreachable', hint: 'Every call missed — mark cancelled (Unreachable) or keep trying', tone: 'bad', step: 8 },
+  { id: 'waiting_admin', label: 'Waiting for admin', hint: 'Payment screenshot sent — admin will verify', tone: 'muted' },
+  { id: 'scheduled', label: 'Follow-ups later', hint: 'Not due yet', tone: 'muted' },
+]
+
+export function workQueue(order, followup, now = Date.now()) {
+  if (order.stage === 'cancelled') return order.cancel_review_needed ? 'cancelled' : null
+  if (!['pending', 'confirmed'].includes(order.stage)) return null
+  if (order.stage === 'confirmed' && order.ready) return 'ready'
+  const isBank = order.payment_method === 'bank'
+  if (isBank && order.payment_status === 'screenshot_received' && order.stage === 'pending') return 'waiting_admin'
+  if (followup) return Date.parse(followup.due_at) <= now ? 'due' : 'scheduled'
+  const flags = order.flags || []
+  if (flags.includes('unreachable')) return 'unreachable'
+  if (order.stage === 'confirmed') return 'check'
+  if (isBank && order.payment_status !== 'paid') return 'bank'
+  if (flags.includes('not_on_whatsapp')) return 'notwa'
+  return 'pending'
+}
+
+export function ageDays(iso, now = Date.now()) {
+  return (now - Date.parse(iso)) / 86400000
+}
+
+export function formatAddressLines(addr) {
+  const a = addr || {}
+  return [a.address1, a.address2, [a.city, a.province].filter(Boolean).join(', ')].filter(Boolean)
+}
+
+export function money(n) {
+  return `Rs. ${Math.round(Number(n) || 0).toLocaleString('en-PK')}`
 }

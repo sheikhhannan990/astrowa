@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { getCurrentStaffId } from './currentStaff'
+import { supabase } from './supabaseClient'
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL
 
@@ -14,13 +14,25 @@ const apiClient = axios.create({
   },
 })
 
-// Every request says which team member is using this device, so the
-// backend can record who did what.
-apiClient.interceptors.request.use((config) => {
-  const staffId = getCurrentStaffId()
-  if (staffId) config.headers['X-Staff-Id'] = staffId
+// Every request carries the signed-in person's session token; the backend
+// checks it (and the person's role) on every action.
+apiClient.interceptors.request.use(async (config) => {
+  const { data } = await supabase.auth.getSession()
+  const token = data?.session?.access_token
+  if (token) config.headers.Authorization = `Bearer ${token}`
   return config
 })
+
+// Session expired or revoked: sign out so the login screen shows.
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    if (error?.response?.status === 401 && error.response.data?.auth === 401) {
+      await supabase.auth.signOut().catch(() => {})
+    }
+    return Promise.reject(error)
+  },
+)
 
 export async function sendMessage(phone, message, conversationId, extra = {}) {
   try {
@@ -139,6 +151,17 @@ export const deleteNote = async (id) => (await apiClient.delete(`/notes/${id}`))
 export const createFollowup = (body) => post('/followups', body)
 export const completeFollowup = (id) => post(`/followups/${id}/done`)
 export const markNoReplyNeeded = (conversationId) => post(`/conversations/${conversationId}/no-reply-needed`)
+export const markConversationRead = (conversationId) => post(`/conversations/${conversationId}/read`)
+export const importShopifyOrders = (days = 30) => post('/admin/import-shopify-orders', { days })
+export async function uploadPaymentScreenshot(orderId, file) {
+  const form = new FormData()
+  form.append('file', file, file.name || 'screenshot.png')
+  const response = await apiClient.post(`/orders/${orderId}/payment-screenshot`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 60000,
+  })
+  return response.data
+}
 export const listTeam = async () => (await apiClient.get('/team')).data
 export const addTeamMember = (body) => post('/team', body)
 export const updateTeamMember = async (userId, body) => (await apiClient.patch(`/team/${userId}`, body)).data
