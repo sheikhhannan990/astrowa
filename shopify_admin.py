@@ -8,11 +8,18 @@ Used to keep Shopify in step with what the team does in the inbox:
   * paid       — an admin's verified bank payment marks the order paid, so
                  PostEx books it with COD Rs 0.
 
-Needs SHOPIFY_STORE_DOMAIN (e.g. astro-lamps.myshopify.com) and
-SHOPIFY_ADMIN_TOKEN (custom app, scopes read_orders + write_orders).
+Needs SHOPIFY_STORE_DOMAIN (e.g. astro-lamps.myshopify.com) plus either
+  * SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET — an app made in Shopify's Dev
+    Dashboard (scopes read_orders + write_orders, installed on the store). The
+    server swaps them for an access token, which Shopify expires after 24h; a
+    fresh one is fetched automatically. (The way to do it since Jan 2026.)
+  * or SHOPIFY_ADMIN_TOKEN — a permanent token from an older custom app made
+    in the store admin before 2026.
 """
 import logging
 import os
+import threading
+import time
 
 import requests
 
@@ -31,8 +38,62 @@ def _domain():
     return d
 
 
-def _token():
+def _static_token():
     return (os.getenv("SHOPIFY_ADMIN_TOKEN") or "").strip()
+
+
+def _client_credentials():
+    cid = (os.getenv("SHOPIFY_CLIENT_ID") or "").strip()
+    secret = (os.getenv("SHOPIFY_CLIENT_SECRET") or "").strip()
+    return (cid, secret) if cid and secret else None
+
+
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_CACHE = {"token": None, "expires": 0.0}
+_REFRESH_EARLY = 300  # renew 5 minutes before Shopify's expiry
+
+
+def _forget_token():
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE.update(token=None, expires=0.0)
+
+
+def _token():
+    """Access token for Admin API calls (static, or fetched and cached)."""
+    static = _static_token()
+    if static:
+        return static
+    creds = _client_credentials()
+    if not creds:
+        return ""
+    with _TOKEN_LOCK:
+        if _TOKEN_CACHE["token"] and _TOKEN_CACHE["expires"] > time.time():
+            return _TOKEN_CACHE["token"]
+        try:
+            resp = requests.post(
+                f"https://{_domain()}/admin/oauth/access_token",
+                data={"grant_type": "client_credentials", "client_id": creds[0], "client_secret": creds[1]},
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                timeout=15,
+            )
+        except requests.exceptions.RequestException as e:
+            raise ShopifyError(f"Couldn't reach Shopify to sign in ({type(e).__name__}). Please try again.")
+        body = {}
+        try:
+            body = resp.json()
+        except ValueError:
+            pass
+        token = body.get("access_token") if resp.status_code == 200 else None
+        if not token:
+            err = body.get("error") or body.get("errors") or resp.status_code
+            log.warning(f"Shopify token request failed: {err}")
+            if err == "shop_not_permitted":
+                raise ShopifyError("Shopify refused: the app must be made in the same Shopify account (organization) as the store.")
+            raise ShopifyError("Shopify refused the app's Client ID / secret, or the app isn't installed on the store.")
+        lifetime = float(body.get("expires_in") or 86399)
+        _TOKEN_CACHE.update(token=token, expires=time.time() + max(60.0, lifetime - _REFRESH_EARLY))
+        log.info(f"Shopify access token renewed (scopes: {body.get('scope', '?')})")
+        return token
 
 
 def _version():
@@ -40,7 +101,7 @@ def _version():
 
 
 def configured():
-    return bool(_domain() and _token())
+    return bool(_domain() and (_static_token() or _client_credentials()))
 
 
 def order_gid(order_id):
@@ -50,9 +111,9 @@ def order_gid(order_id):
     return s if s.startswith("gid://") else f"gid://shopify/Order/{s}"
 
 
-def graphql(query, variables=None, timeout=15):
+def graphql(query, variables=None, timeout=15, _retry=True):
     if not configured():
-        raise ShopifyError("Shopify isn't connected yet (SHOPIFY_STORE_DOMAIN / SHOPIFY_ADMIN_TOKEN missing).")
+        raise ShopifyError("Shopify isn't connected yet (SHOPIFY_STORE_DOMAIN and the app's Client ID/secret are missing).")
     url = f"https://{_domain()}/admin/api/{_version()}/graphql.json"
     try:
         resp = requests.post(
@@ -65,6 +126,9 @@ def graphql(query, variables=None, timeout=15):
         raise ShopifyError("Shopify took too long to answer. Please try again.")
     except requests.exceptions.RequestException as e:
         raise ShopifyError(f"Couldn't reach Shopify ({type(e).__name__}). Please try again.")
+    if resp.status_code == 401 and _retry and not _static_token():
+        _forget_token()  # token expired early or was revoked: get a new one once
+        return graphql(query, variables, timeout, _retry=False)
     if resp.status_code == 401 or resp.status_code == 403:
         raise ShopifyError("Shopify refused the request: check the Admin API token and its read/write orders permission.")
     if resp.status_code >= 400:

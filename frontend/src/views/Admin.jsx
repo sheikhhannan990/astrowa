@@ -172,7 +172,7 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
 
         {message && <div className={message.tone === 'ok' ? 'td-ok' : 'td-error'}>{message.text}</div>}
         {config && config.shopify_connected === false && (
-          <div className="td-error">Shopify isn't connected: set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_TOKEN on the server.</div>
+          <div className="td-error">Shopify isn't connected yet: add the Shopify app's Client ID and Client secret on the server (see ROLLOUT.md, step 2).</div>
         )}
 
         <div className="td-kpis">
