@@ -2848,7 +2848,7 @@ def _conversation(conversation_id):
 @app.route("/me", methods=["GET", "OPTIONS"])
 @require_staff()
 def me(staff):
-    safe = {k: staff.get(k) for k in ("user_id", "name", "email", "role", "active")}
+    safe = {k: staff.get(k) for k in ("user_id", "name", "username", "email", "role", "active")}
     return jsonify({"success": True, "staff": safe}), 200
 
 

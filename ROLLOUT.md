@@ -42,13 +42,16 @@ was applied to Supabase. It only *added* columns/tables, so the current inbox is
    The old inbox keeps working exactly as before.
 
 ## 4. Create the logins
-In the same Bash console (it asks for each password twice; min 10 characters):
+People sign in with a **username** (no email). Hannan (admin) and Ayyan (order
+handler) are already set up in the team list; just set their passwords. In a Bash
+console (it asks for the password twice; min 10 characters):
 ```bash
-python3 scripts/create_user.py arham@yourmail.com "Arham" admin
-python3 scripts/create_user.py hannan@yourmail.com "Hannan" admin
-python3 scripts/create_user.py astrolampsorders@gmail.com "Order Handler" agent
+cd ~/astrowa
+python3 scripts/create_user.py hannan
+python3 scripts/create_user.py ayyan
 ```
-Use exactly **"Hannan"** for your cofounder so his existing activity history stays linked.
+To add someone new later: `python3 scripts/create_user.py <username> "Name" admin|agent`.
+Run it again with the same username to reset a forgotten password.
 
 ## 5. Frontend (Netlify)
 Merge the pull request (or deploy the branch). Netlify builds it automatically.
@@ -80,7 +83,7 @@ Remove the **Cancel** permission (and keep Mark as paid / Edit orders / Refund o
 ---
 
 ### What changed for the order handler
-- Signs in with his own email; can't open the Admin page or do admin actions (checked on the server).
+- Signs in with his own username; can't open the Admin page or do admin actions (checked on the server).
 - **My work** page: his lists in the order of his day, each one regardless of order date.
 - READY is set by him (button), pushed to Shopify as the `READY` tag; removed automatically on
   cancel / didn't-pick-up / shipped.
