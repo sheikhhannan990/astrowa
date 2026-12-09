@@ -257,7 +257,9 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
               <section className="op-section">
                 <div className="op-ready-box">
                   <strong>READY in Shopify</strong>
-                  <span className="op-muted">by {order.ready_by || '—'} · {formatPkt(order.ready_at)}</span>
+                  {(order.ready_by || order.ready_at) && (
+                    <span className="op-muted">{[order.ready_by && `by ${order.ready_by}`, order.ready_at && formatPkt(order.ready_at)].filter(Boolean).join(' · ')}</span>
+                  )}
                 </div>
                 <div className="op-outcomes">
                   <button type="button" className="op-outcome op-tone-warn" disabled={busy}
@@ -438,7 +440,7 @@ function CallMissButtons({ busy, run, setPanel }) {
   return (
     <>
       <button type="button" className="op-outcome op-tone-warn" disabled={busy}
-        onClick={() => run('call', { outcome: 'no_answer' }, { success: 'Added to follow-ups. Send a WhatsApp Business message too.' })}>📵 Didn't pick up</button>
+        onClick={() => run('call', { outcome: 'no_answer' }, { success: 'Noted. Added to follow-ups. Send a WhatsApp Business message too.' })}>📵 Didn't pick up</button>
       <button type="button" className="op-outcome op-tone-neutral" disabled={busy} onClick={() => setPanel('callback')}>Call back at…</button>
       <button type="button" className="op-outcome op-tone-bad" disabled={busy}
         onClick={() => run('call', { outcome: 'wrong_number' }, { success: 'Marked wrong number.' })}>Wrong number</button>

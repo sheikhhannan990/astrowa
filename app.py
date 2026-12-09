@@ -3070,8 +3070,16 @@ def order_action(order_id, staff):
         elif outcome == "cancelled":
             order = set_order_stage(order, "cancelled", who, reason=data.get("reason") or "Cancelled on call")
             summary += f" ({order.get('cancel_reason')})"
-        if (data.get("note") or "").strip():
-            _add_note(staff, conv_id, order_id, data["note"].strip())
+        # Every call result goes in the order's notes (the call history the
+        # handler and admins read), with anything he typed underneath.
+        note_text = summary.replace(f"Call {num}: ", "📞 ", 1)
+        typed = (data.get("note") or "").strip()
+        if typed and typed not in note_text:
+            note_text += f"\n{typed}"
+        try:
+            _add_note(staff, conv_id, order_id, note_text)
+        except Exception as e:
+            log.warning(f"call note not saved for {num}: {e}")
         log_activity(staff, "call", summary, conversation_id=conv_id, order_id=order_id,
                      meta={"outcome": outcome, "attempt": attempts})
 
