@@ -681,7 +681,7 @@
   color: #283593;
 }
 
-/* Blue dot on the picture: this customer's order is READY to book */
+/* Green dot on the picture: this customer's order is READY to book */
 .cl-ready-dot {
   position: absolute;
   right: -1px;
@@ -689,7 +689,7 @@
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: #1e88e5;
+  background: #00a884;
   border: 2.5px solid #fff;
   box-sizing: border-box;
 }
