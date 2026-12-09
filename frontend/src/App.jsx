@@ -155,7 +155,7 @@ function Workspace({ staff, onSignOut }) {
 
   let content
   if (view === 'work') {
-    content = <Work data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
+    content = <Work data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} onGoToInbox={() => setView('inbox')} />
   } else if (view === 'admin' && staff.role === 'admin') {
     content = <Admin data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
   } else if (view === 'today') {
