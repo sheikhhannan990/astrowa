@@ -137,6 +137,7 @@ export default function ConversationList({
   loading,
   error,
   searchTerm,
+  readyIds,
   onSearchChange,
   filter,
   onFilterChange,
@@ -471,6 +472,9 @@ export default function ConversationList({
                   style={{ background: `linear-gradient(135deg, ${g1}, ${g2})` }}
                 >
                   {initial}
+                  {readyIds?.has(conversation.id) && (
+                    <span className="cl-ready-dot" title="Order is READY" aria-label="Order is READY" />
+                  )}
                 </div>
 
                 <div className="cl-row">

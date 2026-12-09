@@ -336,6 +336,7 @@
 }
 
 .cl-avatar {
+  position: relative;
   width: 49px;
   height: 49px;
   border-radius: 50%;
@@ -678,4 +679,17 @@
 .cl-tag-screenshot {
   background: #e8eaf6;
   color: #283593;
+}
+
+/* Blue dot on the picture: this customer's order is READY to book */
+.cl-ready-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #1e88e5;
+  border: 2.5px solid #fff;
+  box-sizing: border-box;
 }

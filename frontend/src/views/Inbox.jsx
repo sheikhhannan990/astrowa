@@ -26,6 +26,12 @@ export default function Inbox({
     [orders],
   )
 
+  // Chats whose order is READY (confirmed, waiting to be booked) get a blue dot.
+  const readyIds = useMemo(
+    () => new Set(orders.filter((o) => o.ready && o.stage === 'confirmed' && o.conversation_id).map((o) => o.conversation_id)),
+    [orders],
+  )
+
   const chatOrders = useMemo(() => {
     if (!selectedConversation) return []
     return orders
@@ -127,6 +133,7 @@ export default function Inbox({
       counts={counts}
       staff={staff}
       importantIds={importantIds}
+      readyIds={readyIds}
     />
   )
 
