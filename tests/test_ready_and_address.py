@@ -95,15 +95,14 @@ def test_order_not_in_shopify_is_not_marked_ready(client, db, shop):
     assert get_order(db, "o1")["ready"] is False
 
 
-def test_no_answer_on_ready_order_removes_ready_and_schedules_call(client, db, shop):
+def test_no_answer_on_ready_order_removes_ready_and_starts_followup(client, db, shop):
     add_order(db, id="o1", stage="confirmed", ready=True)
     r = act(client, "o1", action="call", outcome="no_answer")
     assert r.status_code == 200
     o = get_order(db, "o1")
     assert o["ready"] is False
     assert ("remove_tags", "900001", ["READY"]) in shop.calls
-    open_fu = [f for f in db.tables["followups"] if f["order_id"] == "o1" and f["done_at"] is None]
-    assert len(open_fu) == 1 and open_fu[0]["kind"] == "call"
+    assert o["followup_state"] == "open" and o["followup_step"] == 1
 
 
 def test_cancel_clears_ready_and_tag(client, db, shop):
@@ -120,15 +119,6 @@ def test_cancel_never_touches_shopify_order_status(client, db, shop):
     add_order(db, id="o1", stage="pending")
     act(client, "o1", action="cancel", reason="Changed mind")
     assert all(c[0] in ("remove_tags",) for c in shop.calls)
-
-
-def test_unreachable_after_five_attempts(client, db, shop):
-    add_order(db, id="o1", stage="pending", call_attempts=4)
-    r = act(client, "o1", action="call", outcome="no_answer")
-    assert r.status_code == 200
-    o = get_order(db, "o1")
-    assert "unreachable" in o["flags"]
-    assert not [f for f in db.tables.get("followups", []) if f["order_id"] == "o1" and f["done_at"] is None]
 
 
 # ---------- Address ----------

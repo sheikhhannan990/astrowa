@@ -5,9 +5,10 @@ import { useIsAdmin } from '../utils/staffContext'
 import {
   STAGE_LABELS, FLAG_LABELS, PAYMENT_LABELS, DEFAULT_CANCEL_REASONS,
   formatPkt, phoneForDialing, deliveryDays, whatsappLink, formatAddressLines, money,
-  pktLocalInputToISO, isoToPktLocalInput,
+  FOLLOWUP_STEPS, FOLLOWUP_RESULT_LABELS, NO_RESPONSE_REASON, followupSummary,
 } from '../utils/workflow'
 import ConfirmDialog from './ConfirmDialog'
+import FollowupTracker from './FollowupTracker'
 import './OrderPanel.css'
 
 // Warnings worth showing (the handler checks addresses himself, so there
@@ -33,7 +34,12 @@ function nextStep(order, followup, isAdmin) {
     if (order.payment_status === 'not_received') return 'Payment not found in the bank. Tell the customer and offer COD.'
     return 'Ask the customer to send the payment (or switch to COD).'
   }
-  if (followup && Date.parse(followup.due_at) > Date.now()) return `Next call ${formatPkt(followup.due_at)}.`
+  if (order.followup_state === 'open') {
+    const step = order.followup_step || 1
+    return step === 3
+      ? "Follow-up Day 3: last call. No answer → cancel as no response."
+      : `In follow-up: ${FOLLOWUP_STEPS[step]}. Call; confirmed → done, no answer → press Didn't pick up.`
+  }
   if (order.stage === 'confirmed') return 'Check the address. Complete → Mark READY. Not complete → call and update it.'
   return 'Call the customer to confirm the order and the address.'
 }
@@ -47,7 +53,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
   const [panel, setPanel] = useState(null) // 'cancel' | 'callback' | 'address' | 'checked'
   const [noteText, setNoteText] = useState('')
   const [copied, setCopied] = useState(false)
-  const [confirm, setConfirm] = useState(null) // { kind: 'paid' | 'not_received' | 'returned' }
+  const [confirm, setConfirm] = useState(null) // { kind: 'paid' | 'not_received' | 'returned' | 'no_response', last? }
   const [followup, setFollowup] = useState(null)
   const [shots, setShots] = useState([])
 
@@ -88,7 +94,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
       else if (success) setNotice(success)
       setPanel(null)
       loadExtras().catch(() => {})
-      return true
+      return res || true
     } catch (err) {
       const data = err?.response?.data
       if (data?.order) onOrderUpdated?.(data.order)
@@ -178,6 +184,16 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
           <>
             <div className="op-next">{nextStep(order, followup, isAdmin)}</div>
 
+            {order.followup_state && (
+              <div className={`op-fu is-${order.followup_state}`}>
+                <div className="op-fu-head">
+                  <strong>{order.followup_state === 'open' ? `Follow-up · ${FOLLOWUP_STEPS[order.followup_step || 1]}` : `Follow-up: ${FOLLOWUP_RESULT_LABELS[order.followup_state]}`}</strong>
+                  {order.followup_started_by && <span className="op-muted">started by {order.followup_started_by}</span>}
+                </div>
+                <FollowupTracker order={order} />
+              </div>
+            )}
+
             {flags.length > 0 && (
               <div className="op-flags">
                 {flags.map((f) => <span key={f} className={`op-flag op-flag-${f}`}>⚠ {FLAG_LABELS[f] || f}</span>)}
@@ -248,7 +264,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
                         onClick={() => run('call', { outcome: 'confirmed' }, { success: 'Confirmed. Check the address, then mark READY.' })}>Confirmed (fix address next)</button>
                     </>
                   )}
-                  <CallMissButtons busy={busy} run={run} setPanel={setPanel} />
+                  <CallMissButtons order={order} busy={busy} run={run} setConfirm={setConfirm} />
                 </div>
               </section>
             )}
@@ -296,7 +312,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
                           onClick={() => run('screenshot_in_chat', {}, { success: 'Marked “screenshot received”.' })}>Screenshot is in the chat</button>
                         <button type="button" className="op-outcome op-tone-good" disabled={busy}
                           onClick={() => run('call', { outcome: 'confirmed', note: 'Customer confirmed, will send payment' }, { success: 'Noted: customer will pay.' })}>Confirmed — will pay</button>
-                        <CallMissButtons busy={busy} run={run} setPanel={setPanel} />
+                        <CallMissButtons order={order} busy={busy} run={run} setConfirm={setConfirm} />
                         <button type="button" className="op-outcome" disabled={busy}
                           onClick={() => run('switch_cod', {}, { success: 'Switched to COD (full price). Now confirm it.' })}>Switch to COD</button>
                       </div>
@@ -362,10 +378,6 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
                 </div>
               </div>
             )}
-            {panel === 'callback' && (
-              <CallbackPicker busy={busy} onCancel={() => setPanel(null)}
-                onPick={(iso) => run('call', { outcome: 'call_back', callback_at: iso }, { success: 'Call-back scheduled.' })} />
-            )}
           </>
         )}
 
@@ -425,6 +437,18 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
           <p>{order.order_number} goes back to the handler's Bank list to tell the customer and offer COD.</p>
         </ConfirmDialog>
       )}
+      {confirm?.kind === 'no_response' && order && (
+        <ConfirmDialog title={`Cancel ${order.order_number}: no response?`} confirmLabel="Yes, cancel" danger busy={busy}
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => {
+            if (await run('cancel_no_response', confirm.last ? {} : { force: true }, { success: 'Cancelled: no response after all follow-ups.' })) setConfirm(null)
+          }}>
+          {confirm.last
+            ? <p>That was the last follow-up call. The order will be cancelled as “{NO_RESPONSE_REASON}”.</p>
+            : <p>Follow-ups aren't finished yet{order.followup_state === 'open' ? ` (it's on ${FOLLOWUP_STEPS[order.followup_step || 1]})` : ''}. Normally: Day 1 two calls + WhatsApp message, Day 2 one call, Day 3 last call. Cancel anyway?</p>}
+          <p className="op-muted">{followupSummary(order)}</p>
+        </ConfirmDialog>
+      )}
       {confirm?.kind === 'returned' && order && (
         <ConfirmDialog title={`Mark ${order.order_number} as returned?`} confirmLabel="Mark returned" danger busy={busy}
           onCancel={() => setConfirm(null)}
@@ -436,14 +460,39 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
   )
 }
 
-function CallMissButtons({ busy, run, setPanel }) {
+function CallMissButtons({ order, busy, run, setConfirm }) {
+  const inFollowup = order.followup_state === 'open'
+  const notOnWhatsapp = (order.flags || []).includes('not_on_whatsapp')
+  async function noAnswer(messaged) {
+    const res = await run('call', { outcome: 'no_answer', messaged }, {
+      success: inFollowup ? "Noted. It comes back on tomorrow's follow-ups." : 'Added to follow-ups. 2nd call at the end of your shift.',
+    })
+    if (res?.followup_last) setConfirm({ kind: 'no_response', last: true })
+  }
   return (
     <>
-      <button type="button" className="op-outcome op-tone-warn" disabled={busy}
-        onClick={() => run('call', { outcome: 'no_answer' }, { success: 'Noted. Added to follow-ups. Send a WhatsApp Business message too.' })}>📵 Didn't pick up</button>
-      <button type="button" className="op-outcome op-tone-neutral" disabled={busy} onClick={() => setPanel('callback')}>Call back at…</button>
+      {inFollowup ? (
+        <>
+          <button type="button" className="op-outcome op-tone-warn" disabled={busy} onClick={() => noAnswer(false)}>📵 Didn't pick up</button>
+          {!notOnWhatsapp && (
+            <button type="button" className="op-outcome op-tone-neutral" disabled={busy}
+              onClick={() => run('followup_message', {}, { success: 'Noted: messaged on WhatsApp Business.' })}>💬 Messaged on WhatsApp</button>
+          )}
+        </>
+      ) : (
+        <button type="button" className="op-outcome op-tone-warn" disabled={busy} onClick={() => noAnswer(!notOnWhatsapp)}
+          title={notOnWhatsapp ? undefined : 'Message them on WhatsApp Business (Pending Orders label) first'}>
+          {notOnWhatsapp ? "📵 Didn't pick up" : "📵 Didn't pick up · messaged"}
+        </button>
+      )}
+      <button type="button" className="op-outcome op-tone-neutral" disabled={busy}
+        onClick={() => run('call', { outcome: 'call_back' }, { success: 'Noted: call again on the next follow-up.' })}>Asked to call later</button>
       <button type="button" className="op-outcome op-tone-bad" disabled={busy}
         onClick={() => run('call', { outcome: 'wrong_number' }, { success: 'Marked wrong number.' })}>Wrong number</button>
+      {inFollowup && (
+        <button type="button" className="op-outcome op-tone-bad" disabled={busy}
+          onClick={() => setConfirm({ kind: 'no_response', last: false })}>✕ No response, cancel…</button>
+      )}
     </>
   )
 }
@@ -463,20 +512,6 @@ function AddressEditor({ order, address, busy, onSave, onCancel }) {
         <button type="submit" className="op-btn op-btn-primary" disabled={busy || !canSave}>{busy ? 'Saving…' : 'Save address'}</button>
       </div>
       <div className="op-hint">Saved to the Shopify order too, so the PostEx label has it.</div>
-    </form>
-  )
-}
-
-function CallbackPicker({ busy, onPick, onCancel }) {
-  const [value, setValue] = useState(() => isoToPktLocalInput(new Date(Date.now() + 2 * 3600000)))
-  return (
-    <form className="op-form" onSubmit={(e) => { e.preventDefault(); onPick(pktLocalInputToISO(value)) }}>
-      <label className="op-label" htmlFor="cb-when">Call back at (Pakistan time)</label>
-      <input id="cb-when" type="datetime-local" value={value} onChange={(e) => setValue(e.target.value)} />
-      <div className="op-form-actions">
-        <button type="button" className="op-btn" onClick={onCancel} disabled={busy}>Cancel</button>
-        <button type="submit" className="op-btn op-btn-primary" disabled={busy || !value}>Schedule</button>
-      </div>
     </form>
   )
 }

@@ -255,22 +255,20 @@ export const QUEUES = [
   { id: 'notwa', label: 'Not on WhatsApp', hint: 'Call to confirm the order and the address.', tone: 'warn', group: 'todo' },
   { id: 'pending', label: 'Not confirmed yet', hint: 'No reply to the confirmation message. Call to confirm.', tone: 'warn', group: 'todo' },
   { id: 'bank', label: 'Bank pending', hint: 'Ask for the payment screenshot, or offer COD.', tone: 'bank', group: 'todo' },
-  { id: 'due', label: 'Calls due', hint: "Customers who didn't pick up earlier. Call again.", tone: 'bad', group: 'todo' },
-  { id: 'unreachable', label: "Couldn't reach", hint: 'Every call missed. Cancel as Unreachable, or try once more.', tone: 'bad', group: 'todo' },
+  { id: 'followup', label: "Today's follow-ups", hint: "Customers who didn't pick up. Call them again today.", tone: 'bad', group: 'todo' },
   { id: 'ready', label: 'Ready to book', hint: 'Book in Shopify → "Ready to book" view, then send the labels.', tone: 'ready', group: 'waiting' },
   { id: 'waiting_admin', label: 'Screenshot received', hint: 'Payment screenshot received. Admin will verify and mark paid.', tone: 'bank', group: 'waiting' },
-  { id: 'scheduled', label: 'Calls later', hint: 'Follow-up calls that are not due yet.', tone: 'muted', group: 'waiting' },
 ]
 
-export function workQueue(order, followup, now = Date.now()) {
+export function workQueue(order, _followup, now = Date.now()) { // eslint-disable-line no-unused-vars
   if (order.stage === 'cancelled') return order.cancel_review_needed ? 'cancelled' : null
   if (!['pending', 'confirmed'].includes(order.stage)) return null
   if (order.stage === 'confirmed' && order.ready) return 'ready'
   const isBank = order.payment_method === 'bank'
   if (isBank && order.payment_status === 'screenshot_received' && order.stage === 'pending') return 'waiting_admin'
-  if (followup) return Date.parse(followup.due_at) <= now ? 'due' : 'scheduled'
+  // In follow-up (didn't pick up): one list, worked day by day.
+  if (order.followup_state === 'open') return 'followup'
   const flags = order.flags || []
-  if (flags.includes('unreachable')) return 'unreachable'
   if (order.stage === 'confirmed') return 'check'
   if (isBank && order.payment_status !== 'paid') return 'bank'
   if (flags.includes('not_on_whatsapp')) return 'notwa'
@@ -288,4 +286,45 @@ export function formatAddressLines(addr) {
 
 export function money(n) {
   return `Rs. ${Math.round(Number(n) || 0).toLocaleString('en-PK')}`
+}
+
+// ---------- Follow-ups (no times: one step per day) ----------
+export const NO_RESPONSE_REASON = 'No response after all follow-ups'
+export const FOLLOWUP_STEPS = { 1: 'Day 1 – 2nd call', 2: 'Day 2 – call', 3: 'Day 3 – last call' }
+export const FOLLOWUP_RESULT_LABELS = { open: 'In follow-up', confirmed: 'Confirmed', cancelled: 'Cancelled', no_response: 'No response' }
+
+// Today's date in Pakistan as YYYY-MM-DD (matches followup_last_try_on).
+export function pktDate(now = Date.now()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
+}
+
+// On today's list: Day 1 2nd calls (same day) always; Day 2/3 once per day.
+export function followupDueToday(order, now = Date.now()) {
+  if (order.followup_state !== 'open') return false
+  if ((order.followup_step || 1) === 1) return true
+  const last = order.followup_last_try_on
+  return !last || String(last) < pktDate(now)
+}
+
+// Tried today already (any call or message logged today, PKT).
+export function followupTriedToday(order, now = Date.now()) {
+  const today = pktDate(now)
+  return (order.followup_log || []).some((e) => e.kind !== 'result' && pktDate(Date.parse(e.at)) === today)
+}
+
+// Per-day summary of the follow-up log: [{ day, calls, messages }] for days 1–3.
+export function followupDays(order) {
+  const days = [1, 2, 3].map((day) => ({ day, calls: 0, messages: 0 }))
+  for (const e of order.followup_log || []) {
+    const d = days[Math.min(Math.max(e.day || 1, 1), 3) - 1]
+    if (e.kind === 'call') d.calls += 1
+    else if (e.kind === 'message') d.messages += 1
+  }
+  return days
+}
+
+export function followupSummary(order) {
+  return followupDays(order).filter((d) => d.calls || d.messages)
+    .map((d) => `Day ${d.day}: ${[d.calls && `${d.calls} call${d.calls === 1 ? '' : 's'}`, d.messages && 'message'].filter(Boolean).join(' + ')}`)
+    .join(' · ') || 'No attempts recorded'
 }

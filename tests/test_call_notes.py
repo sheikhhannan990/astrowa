@@ -14,7 +14,7 @@ def test_didnt_pick_up_adds_note_with_next_try(client, db, shop):
     add_order(db, id="o1")
     assert call(client, "o1", outcome="no_answer").status_code == 200
     (body,) = notes(db, "o1")
-    assert body.startswith("📞 No answer (attempt 1)") and "call again" in body
+    assert body.startswith("📵 No answer (Day 1, 1st call)") and "added to follow-ups" in body
     assert db.tables["notes"][0]["author_name"]
 
 
@@ -22,7 +22,7 @@ def test_second_miss_adds_second_note(client, db, shop):
     add_order(db, id="o1")
     call(client, "o1", outcome="no_answer")
     call(client, "o1", outcome="busy")
-    assert len(notes(db, "o1")) == 2 and "attempt 2" in notes(db, "o1")[1]
+    assert len(notes(db, "o1")) == 2 and "Day 1, 2nd call" in notes(db, "o1")[1]
 
 
 def test_typed_note_goes_under_the_call_line_once(client, db, shop):

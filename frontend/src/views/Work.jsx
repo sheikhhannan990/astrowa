@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import OrderChatPane from '../components/OrderChatPane'
+import FollowupTracker from '../components/FollowupTracker'
 import { useStaff } from '../utils/staffContext'
 import { orderAction, errorText } from '../utils/api'
 import {
-  PAYMENT_LABELS, ACTIVE_DAYS, FLAG_LABELS, workQueue, isOldForWork, formatAge, formatPkt,
+  PAYMENT_LABELS, ACTIVE_DAYS, FLAG_LABELS, workQueue, isOldForWork, formatAge,
   whatsappLink, phoneForDialing, money, formatAddressLines, startOfTodayPKT,
+  followupDueToday, NO_RESPONSE_REASON,
 } from '../utils/workflow'
 import './views.css'
 import './work.css'
@@ -29,12 +31,12 @@ const STEPS = [
   },
   {
     id: 'notwa', queue: 'notwa', title: 'Call customers not on WhatsApp',
-    what: "They can't get our message. Call to confirm the order and the address.",
+    what: "They can't get our message. Call to confirm the order and the address. No answer → press “No answer”. It moves to Today's follow-ups.",
     done: 'Everyone has been called.',
   },
   {
     id: 'pending', queue: 'pending', title: "Call customers who haven't confirmed",
-    what: 'No reply to the confirmation message yet. Call, confirm the order and the address.',
+    what: "No reply to the confirmation message yet. Call: confirmed → done. No answer → message them on WhatsApp Business (Pending Orders label), then press “No answer · messaged”. It moves to Today's follow-ups.",
     done: 'Every order is confirmed or followed up.',
   },
   {
@@ -43,14 +45,14 @@ const STEPS = [
     done: 'No bank payments to chase.',
   },
   {
+    id: 'followups', queue: 'followup', title: "Today's follow-ups",
+    what: "Customers who didn't pick up. Call each one once today. Confirmed → it moves to Check address. No answer → it comes back tomorrow.",
+    done: 'All follow-ups done for today.',
+  },
+  {
     id: 'book', queue: 'ready', title: 'Book READY orders and send labels',
     what: null, // its own instructions below
     done: 'Nothing waiting to be booked.',
-  },
-  {
-    id: 'calls', queue: 'due', title: 'Follow-up calls',
-    what: "Customers who didn't pick up earlier. Call again. The app schedules the next try for you.",
-    done: 'No calls due right now.',
   },
 ]
 
@@ -72,7 +74,7 @@ export default function Work({ data, isMobileView, onChatOpenChange, onGoToInbox
   // Sort every open order into exactly one list. Orders older than a few days
   // in the new-order lists are not today's work: they go to the admin.
   const { lists, oldCount } = useMemo(() => {
-    const lists = { check: [], cancelled: [], notwa: [], pending: [], bank: [], ready: [], due: [], scheduled: [], unreachable: [], waiting_admin: [] }
+    const lists = { check: [], cancelled: [], notwa: [], pending: [], bank: [], ready: [], followup: [], waiting_admin: [] }
     let oldCount = 0
     for (const o of openOrders) {
       const q = workQueue(o, followupsByOrder.get(o.id), now)
@@ -80,11 +82,8 @@ export default function Work({ data, isMobileView, onChatOpenChange, onGoToInbox
       if (isOldForWork(o, q, now)) { oldCount += 1; continue }
       lists[q].push(o)
     }
-    const dueAt = (o) => Date.parse(followupsByOrder.get(o.id)?.due_at)
     for (const k of Object.keys(lists)) {
-      lists[k].sort(k === 'due' || k === 'scheduled'
-        ? (a, b) => dueAt(a) - dueAt(b)
-        : (a, b) => Date.parse(a.order_created_at) - Date.parse(b.order_created_at))
+      lists[k].sort((a, b) => Date.parse(a.order_created_at) - Date.parse(b.order_created_at))
     }
     return { lists, oldCount }
   }, [openOrders, followupsByOrder, now])
@@ -95,9 +94,10 @@ export default function Work({ data, isMobileView, onChatOpenChange, onGoToInbox
     return orders.filter((o) => o.stage === 'shipped' && !o.imported && Date.parse(o.updated_at) >= start).length
   }, [orders, now])
 
-  const countFor = (step) => (step.id === 'messages' ? unread : step.id === 'calls'
-    ? lists.due.length + lists.unreachable.length : lists[step.queue].length)
-  const todo = lists.check.length + lists.notwa.length + lists.pending.length + lists.bank.length
+  const followDue = lists.followup.filter((o) => followupDueToday(o, now))
+  const countFor = (step) => (step.id === 'messages' ? unread : step.id === 'followups'
+    ? followDue.length : lists[step.queue].length)
+  const todo = lists.check.length + lists.notwa.length + lists.pending.length + lists.bank.length + lists.followup.length
   const ready = lists.ready.length
   const total = bookedToday + ready + todo
   const current = STEPS.find((s) => countFor(s) > 0)
@@ -200,7 +200,6 @@ export default function Work({ data, isMobileView, onChatOpenChange, onGoToInbox
           )}
 
           <footer className="dp-foot">
-            {lists.scheduled.length > 0 && <span>📅 {lists.scheduled.length} call{lists.scheduled.length === 1 ? '' : 's'} scheduled later. They'll appear in Follow-up calls when due.</span>}
             {lists.waiting_admin.length > 0 && <span>🧾 {lists.waiting_admin.length} bank screenshot{lists.waiting_admin.length === 1 ? '' : 's'} waiting for admin to verify. Nothing to do.</span>}
             {isAdmin && oldCount > 0 && <span>🗂 {oldCount} open orders older than {ACTIVE_DAYS} days are hidden here. See Admin → Older open orders.</span>}
           </footer>
@@ -236,19 +235,30 @@ function StepBody({ step, count, lists, now, followupsByOrder, selected, onOpen,
       </>
     )
   }
-  if (step.id === 'calls') {
+  if (step.id === 'followups') {
+    const due = lists.followup.filter((o) => followupDueToday(o, now))
+    const doneToday = lists.followup.length - due.length
+    const sections = [
+      { step: 3, title: 'Day 3 – last call', hint: 'No answer → cancel as no response.' },
+      { step: 2, title: 'Day 2 – call', hint: '' },
+      { step: 1, title: 'Day 1 – 2nd call', hint: 'Do these at the end of your shift.' },
+    ]
     return (
       <>
         <p className="dp-what">{count ? step.what : step.done}</p>
-        {lists.due.length > 0 && <OrderList orders={lists.due} step="calls" now={now} followupsByOrder={followupsByOrder}
-          selected={selected} onOpen={onOpen} onUpdated={onUpdated} />}
-        {lists.unreachable.length > 0 && (
-          <>
-            <h4 className="dp-sub">Couldn't reach after 5 calls: cancel as Unreachable or try once more</h4>
-            <OrderList orders={lists.unreachable} step="unreachable" now={now} followupsByOrder={followupsByOrder}
-              selected={selected} onOpen={onOpen} onUpdated={onUpdated} />
-          </>
-        )}
+        {sections.map((sec) => {
+          const rows = due.filter((o) => (o.followup_step || 1) === sec.step)
+          if (!rows.length) return null
+          return (
+            <div key={sec.step} className="dp-fu-section">
+              <h4 className={`dp-sub dp-fu-day dp-fu-day-${sec.step}`}>{sec.title} <span>{rows.length}</span>
+                {sec.hint && <em>{sec.hint}</em>}</h4>
+              <OrderList orders={rows} step="followup" now={now} followupsByOrder={followupsByOrder}
+                selected={selected} onOpen={onOpen} onUpdated={onUpdated} />
+            </div>
+          )
+        })}
+        {doneToday > 0 && <p className="dp-small">✓ {doneToday} already called today. They'll be back tomorrow if they still haven't answered.</p>}
       </>
     )
   }
@@ -266,42 +276,50 @@ function OrderList({ orders, step, now, followupsByOrder, selected, onOpen, onUp
   return (
     <ul className={`dp-list ${compact ? 'is-compact' : ''}`}>
       {orders.map((o) => (
-        <OrderLine key={o.id} order={o} step={step} now={now} followup={followupsByOrder.get(o.id)}
+        <OrderLine key={o.id} order={o} step={step} now={now}
           isOpen={selected?.orderId === o.id} onOpen={onOpen} onUpdated={onUpdated} compact={compact} />
       ))}
     </ul>
   )
 }
 
-function OrderLine({ order, step, now, followup, isOpen, onOpen, onUpdated, compact }) {
+function OrderLine({ order, step, now, isOpen, onOpen, onUpdated, compact }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
+  const [askNoResponse, setAskNoResponse] = useState(false)
   const address = formatAddressLines(order.shipping_address).join(', ')
   const warnings = ['refused_before', 'wrong_number', 'shopify_sync_failed']
     .filter((f) => (order.flags || []).includes(f)).map((f) => FLAG_LABELS[f])
   const isBank = order.payment_method === 'bank'
+  const notOnWhatsapp = (order.flags || []).includes('not_on_whatsapp')
 
-  async function markReady(e) {
-    e.stopPropagation()
+  async function run(e, action, body = {}, fallback = 'Something went wrong. Open the order and try again.') {
+    e?.stopPropagation()
     setBusy(true)
     setErr(null)
     try {
-      const res = await orderAction(order.id, 'mark_ready')
+      const res = await orderAction(order.id, action, body)
       if (res?.order) onUpdated?.(res.order)
+      return res
     } catch (ex) {
-      setErr(errorText(ex, "Couldn't mark READY. Open the order to see why."))
+      setErr(errorText(ex, fallback))
+      return null
     } finally {
       setBusy(false)
     }
   }
 
+  async function noAnswer(e, messaged) {
+    const res = await run(e, 'call', { outcome: 'no_answer', messaged })
+    if (res?.followup_last) setAskNoResponse(true)
+  }
+
   let note = null
-  if (followup && (step === 'calls' || step === 'search')) note = `Call due ${formatPkt(followup.due_at)}`
-  else if (step === 'cancelled') note = order.cancel_reason ? `Reason: ${order.cancel_reason}` : 'No reason yet'
-  else if (step === 'unreachable') note = `${order.call_attempts || 0} calls missed`
+  if (step === 'cancelled') note = order.cancel_reason ? `Reason: ${order.cancel_reason}` : 'No reason yet'
   else if (isBank && order.payment_status && order.payment_status !== 'none') note = PAYMENT_LABELS[order.payment_status]
   else if (step === 'pending' && order.call_attempts) note = `${order.call_attempts} call${order.call_attempts === 1 ? '' : 's'} so far`
 
+  const inFollowup = order.followup_state === 'open'
   const go = () => onOpen(order)
   return (
     <li className={`dp-row ${isOpen ? 'is-open' : ''}`} onClick={go} onKeyDown={(e) => e.key === 'Enter' && go()} tabIndex={0}>
@@ -310,15 +328,17 @@ function OrderLine({ order, step, now, followup, isOpen, onOpen, onUpdated, comp
           <strong>{order.customer_name || 'Customer'}</strong>
           <span className="dp-ordno">{order.order_number}</span>
           {isBank && <span className="dp-chip dp-chip-bank">Bank</span>}
+          {notOnWhatsapp && step === 'followup' && <span className="dp-chip dp-chip-warn">Not on WhatsApp</span>}
           <span className="dp-age">{formatAge(order.order_created_at, now)} ago</span>
         </div>
         {!compact && (
           <div className={`dp-row-line2 ${step === 'check' ? 'is-address' : ''}`}>
-            {step === 'check' || step === 'notwa' || step === 'pending'
+            {step === 'check' || step === 'notwa' || step === 'pending' || step === 'followup'
               ? <>{address || 'No address'}<span className="dp-dim"> · {order.items_text}</span></>
               : <>{order.items_text}<span className="dp-dim"> · {order.city || ''}</span></>}
           </div>
         )}
+        {(step === 'followup' || (step === 'search' && inFollowup)) && <FollowupTracker order={order} />}
         {(note || warnings.length > 0 || err) && (
           <div className="dp-row-line3">
             {note && <span>{note}</span>}
@@ -326,18 +346,40 @@ function OrderLine({ order, step, now, followup, isOpen, onOpen, onUpdated, comp
             {err && <span className="dp-err">{err}</span>}
           </div>
         )}
+        {askNoResponse && (
+          <div className="dp-ask" onClick={(e) => e.stopPropagation()}>
+            <span>That was the last call. Cancel as “{NO_RESPONSE_REASON}”?</span>
+            <button type="button" className="dp-btn dp-btn-danger" disabled={busy}
+              onClick={async (e) => { if (await run(e, 'cancel_no_response', {}, "Couldn't cancel. Open the order.")) setAskNoResponse(false) }}>
+              Yes, cancel
+            </button>
+            <button type="button" className="dp-btn" disabled={busy} onClick={(e) => { e.stopPropagation(); setAskNoResponse(false) }}>Not yet</button>
+          </div>
+        )}
       </div>
       <div className="dp-row-side" onClick={(e) => e.stopPropagation()}>
         <span className="dp-amount">{money(order.total)}</span>
         <div className="dp-actions">
-          {(step === 'notwa' || step === 'pending' || step === 'calls' || step === 'unreachable') && (
+          {(step === 'notwa' || step === 'pending' || step === 'followup') && (
             <a className="dp-btn dp-btn-soft" href={`tel:${phoneForDialing(order.phone)}`}>📞 Call</a>
+          )}
+          {step === 'pending' && (
+            <button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, true)}
+              title="Customer didn't pick up and you've messaged them on WhatsApp Business">
+              {busy ? 'Saving…' : '📵 No answer · messaged'}
+            </button>
+          )}
+          {(step === 'notwa' || step === 'followup') && (
+            <button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, false)}>
+              {busy ? 'Saving…' : '📵 No answer'}
+            </button>
           )}
           {step === 'bank' && (
             <a className="dp-btn dp-btn-soft" href={whatsappLink(order.phone)} target="_blank" rel="noreferrer">💬 WhatsApp</a>
           )}
           {step === 'check' && (
-            <button type="button" className="dp-btn dp-btn-ready" disabled={busy} onClick={markReady}>
+            <button type="button" className="dp-btn dp-btn-ready" disabled={busy}
+              onClick={(e) => run(e, 'mark_ready', {}, "Couldn't mark READY. Open the order to see why.")}>
               {busy ? 'Saving…' : '✓ Mark READY'}
             </button>
           )}

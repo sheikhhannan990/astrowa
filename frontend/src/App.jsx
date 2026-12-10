@@ -7,6 +7,7 @@ import Inbox from './views/Inbox'
 import Today from './views/Today'
 import Work from './views/Work'
 import Admin from './views/Admin'
+import Followups from './views/Followups'
 import './App.css'
 
 const ICONS = {
@@ -14,6 +15,7 @@ const ICONS = {
   today: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11zM7 11h5v5H7z',
   inbox: 'M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-2 12H6v-2h12v2zm0-3H6V9h12v2zm0-3H6V6h12v2z',
   admin: 'M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm4 10H8v-1c0-1.33 2.67-2 4-2s4 .67 4 2v1z',
+  followups: 'M20 15.5c-1.25 0-2.45-.2-3.57-.57a1.02 1.02 0 0 0-1.02.24l-2.2 2.2a15.07 15.07 0 0 1-6.59-6.59l2.2-2.21a.96.96 0 0 0 .25-1A11.36 11.36 0 0 1 8.5 4c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1 0 9.39 7.61 17 17 17 .55 0 1-.45 1-1v-3.5c0-.55-.45-1-1-1zM19 12h2a9 9 0 0 0-9-9v2c3.87 0 7 3.13 7 7zm-4 0h2c0-2.76-2.24-5-5-5v2c1.66 0 3 1.34 3 3z',
   signout: 'M10 17v-3H3v-4h7V7l5 5-5 5zm9-14H12v2h7v14h-7v2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z',
 }
 
@@ -23,7 +25,7 @@ function navFor(role) {
     { id: 'today', label: 'Orders' },
     { id: 'inbox', label: 'Inbox' },
   ]
-  if (role === 'admin') items.unshift({ id: 'admin', label: 'Admin' })
+  if (role === 'admin') items.unshift({ id: 'admin', label: 'Admin' }, { id: 'followups', label: 'Follow-ups' })
   return items
 }
 
@@ -150,12 +152,15 @@ function Workspace({ staff, onSignOut }) {
   const badges = {
     inbox: data.conversations.filter((c) => (c.unread_count || 0) > 0).length,
     work: data.dueCount,
+    followups: data.dueCount,
     admin: data.openOrders.filter((o) => o.payment_status === 'screenshot_received').length,
   }
 
   let content
   if (view === 'work') {
     content = <Work data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} onGoToInbox={() => setView('inbox')} />
+  } else if (view === 'followups' && staff.role === 'admin') {
+    content = <Followups data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
   } else if (view === 'admin' && staff.role === 'admin') {
     content = <Admin data={data} isMobileView={isMobileView} onChatOpenChange={setChatOpen} />
   } else if (view === 'today') {

@@ -735,3 +735,22 @@
 .op-outcomes .op-btn-wide {
   grid-column: 1 / -1;
 }
+
+/* Follow-up status */
+.op-fu {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #f0d68a;
+  background: #fffbea;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.op-fu.is-confirmed { border-color: #9fd8c8; background: #eef8f4; }
+.op-fu.is-cancelled, .op-fu.is-no_response { border-color: #f3c0c0; background: #fdf2f2; }
+.op-fu-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 13.5px; }
+.op-fu .dp-fu-track { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.op-fu .dp-fu-dot { display: inline-flex; gap: 4px; padding: 2px 8px; border-radius: 6px; border: 1px solid #e3e6e8; background: #fff; font-size: 12px; color: #667781; }
+.op-fu .dp-fu-dot b { font-weight: 600; color: #3b4a54; }
+.op-fu .dp-fu-dot.is-current { border-color: #f2b705; }

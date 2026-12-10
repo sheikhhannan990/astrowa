@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { supabase, fetchPaged } from './supabaseClient'
 import { getConfig } from './api'
+import { followupDueToday } from './workflow'
 
 // A month of orders, so Yesterday / Last 7 days / 30 days filters are instant.
 const ORDER_DAYS = 31
@@ -158,10 +159,8 @@ export default function useWorkspaceData() {
     return map
   }, [followups])
 
-  const dueCount = useMemo(() => openOrders.filter((o) => {
-    const f = followupsByOrder.get(o.id)
-    return f && Date.parse(f.due_at) <= now
-  }).length, [openOrders, followupsByOrder, now])
+  // Follow-ups still to do today (nav badge).
+  const dueCount = useMemo(() => openOrders.filter((o) => followupDueToday(o, now)).length, [openOrders, now])
 
   return {
     conversations, orders, openOrders, followups, followupsByOrder, dueCount, now,

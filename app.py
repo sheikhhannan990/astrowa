@@ -2456,6 +2456,85 @@ def create_followup(conversation_id, order_id, kind, due_at, note=None, by_name=
     return rows[0] if rows else None
 
 
+
+# ---------- Follow-up list ----------
+# An order enters follow-up only when the handler presses "Didn't pick up"
+# (first call, + messaged on WhatsApp). Notes never add it. No times: each
+# open follow-up has a step, done once a day, in this order:
+#   Day 1 – 2nd call (end of the same shift) → Day 2 – call → Day 3 – last call
+# → "Cancel: no response after all follow-ups". Confirming, cancelling or
+# shipping the order closes it with that result.
+FOLLOWUP_STEPS = {1: "Day 1 – 2nd call", 2: "Day 2 – call", 3: "Day 3 – last call"}
+NO_RESPONSE_REASON = "No response after all follow-ups"
+FOLLOWUP_RESULTS = {"confirmed": "Confirmed", "cancelled": "Cancelled", "no_response": "Cancelled – no response"}
+
+
+def pkt_today():
+    return now_utc().astimezone(PKT).date()
+
+
+def _fu_entry(kind, result, by_name, day):
+    return {"day": day, "kind": kind, "result": result, "by": by_name, "at": now_utc().isoformat()}
+
+
+def followup_due_today(order, today=None):
+    """Open follow-ups on today's list: Day 1 2nd calls always (same day),
+    Day 2/3 calls once per day."""
+    if order.get("followup_state") != "open":
+        return False
+    if (order.get("followup_step") or 1) == 1:
+        return True
+    last = order.get("followup_last_try_on")
+    return not last or str(last) < str(today or pkt_today())
+
+
+def _followup_close_fields(order, result, by_name):
+    log_ = list(order.get("followup_log") or [])
+    log_.append(_fu_entry("result", result, by_name, order.get("followup_step") or 1))
+    return {"followup_state": result, "followup_closed_at": now_utc().isoformat(),
+            "followup_closed_by": by_name, "followup_log": log_}
+
+
+def followup_record_miss(order, staff, result, messaged=False):
+    """A call that didn't reach the customer (no answer / busy / call back).
+    Not in follow-up yet → starts it (Day 1, 2nd call due at end of shift).
+    In follow-up → this step is done; it moves to the next day's step.
+    Returns (order, text for the note, is_last_step_done)."""
+    who = staff.get("name") or "Staff"
+    today = pkt_today().isoformat()
+    label = CALL_OUTCOMES.get(result, result)
+    if order.get("followup_state") != "open":
+        log_ = [_fu_entry("call", result, who, 1)]
+        if messaged:
+            log_.append(_fu_entry("message", "whatsapp", who, 1))
+        fields = {"followup_state": "open", "followup_step": 1, "followup_last_try_on": today,
+                  "followup_started_at": now_utc().isoformat(), "followup_started_by": who,
+                  "followup_closed_at": None, "followup_closed_by": None, "followup_log": log_}
+        text = f"📵 {label} (Day 1, 1st call)" + (" · 💬 Messaged on WhatsApp" if messaged else "") \
+            + " → added to follow-ups. Next: 2nd call at the end of the shift."
+        return update_order(order["id"], fields) or dict(order, **fields), text, False
+    step = order.get("followup_step") or 1
+    log_ = list(order.get("followup_log") or [])
+    log_.append(_fu_entry("call", result, who, step if step > 1 else 1))
+    if messaged:
+        log_.append(_fu_entry("message", "whatsapp", who, step))
+    fields = {"followup_last_try_on": today, "followup_log": log_}
+    where = {1: "Day 1, 2nd call", 2: "Day 2", 3: "Day 3, last call"}[step]
+    if result == "call_back":
+        # Spoke briefly / asked to call later: today's try is done, same step.
+        text = f"📞 Asked to call back ({where}). Stays in follow-ups."
+        last = False
+    elif step < 3:
+        fields["followup_step"] = step + 1
+        text = f"📵 {label} ({where})" + (" · 💬 Messaged on WhatsApp" if messaged else "") \
+            + f" → next: {FOLLOWUP_STEPS[step + 1]} tomorrow."
+        last = False
+    else:
+        text = f"📵 {label} ({where})" + (" · 💬 Messaged on WhatsApp" if messaged else "") \
+            + " → all follow-ups done."
+        last = True
+    return update_order(order["id"], fields) or dict(order, **fields), text, last
+
 # ---------- Shopify sync (READY tag, paid, address) ----------
 
 def _resolve_shopify_id(order):
@@ -2622,7 +2701,10 @@ def _screenshot_received(order, staff, how):
     conv_id = order.get("conversation_id")
     who = staff.get("name") or "Staff"
     if order.get("payment_status") != "screenshot_received":
-        update_order(order["id"], {"payment_status": "screenshot_received"})
+        fields = {"payment_status": "screenshot_received"}
+        if order.get("followup_state") == "open":
+            fields.update(_followup_close_fields(order, "confirmed", who))
+        update_order(order["id"], fields)
         close_followups(order_id=order["id"], kinds=["call", "awaiting_customer"], by_name=who)
         verb = "Uploaded payment screenshot" if how == "uploaded" else "Payment screenshot received (in chat)"
         log_activity(staff, "payment", f"{verb} for {order['order_number']} — waiting for admin",
@@ -2656,6 +2738,9 @@ def set_order_stage(order, stage, by_name, via=None, reason=None, sync_conversat
     flags = [f for f in (order.get("flags") or [])
              if not (stage in ("confirmed", "shipped") and f in ("cancel_requested", "payment_pending", "unreachable"))]
     fields["flags"] = flags
+    if order.get("followup_state") == "open" and stage in ("confirmed", "shipped", "delivered", "cancelled"):
+        result = ("no_response" if reason == NO_RESPONSE_REASON else "cancelled") if stage == "cancelled" else "confirmed"
+        fields.update(_followup_close_fields(order, result, by_name))
     updated = update_order(order["id"], fields) or dict(order, **fields)
 
     if stage in ("confirmed", "cancelled", "shipped", "delivered", "returned"):
@@ -2974,9 +3059,15 @@ def order_action(order_id, staff):
     """All order actions from the inbox, recorded with who did them.
 
     Body: {"action": ..., ...}
-      call            outcome, note?, callback_at? (ISO), address?, reason?
+      call            outcome, note?, messaged?, address?, reason?
                       outcomes: confirmed, confirmed_ready, no_answer, busy,
                       call_back, wrong_number, address_corrected, cancelled
+                      no_answer/busy/call_back put the order in follow-ups (or
+                      move it to its next day); messaged=true records the
+                      WhatsApp Business message sent with it
+      followup_message —                     (messaged on WhatsApp during follow-up)
+      cancel_no_response force?              (Day 3 done → cancelled, "No response
+                                              after all follow-ups"; earlier needs force)
       confirm         —
       confirm_ready   —                      (confirm + READY in one step)
       mark_ready      —                      (Shopify READY tag)
@@ -3028,24 +3119,16 @@ def order_action(order_id, staff):
         }) or order
         close_followups(order_id=order_id, kinds=["call"], by_name=who)
         summary = f"Call {num}: {CALL_OUTCOMES[outcome]} (attempt {attempts})"
-        if outcome in ("no_answer", "busy"):
-            if attempts >= UNREACHABLE_AFTER_ATTEMPTS:
-                order = change_flags(order, add=["unreachable"])
-                summary += " → unreachable"
-            else:
-                due = call_retry_time(now_utc(), attempts)
-                create_followup(conv_id, order_id, "call", due, note=f"Retry call ({CALL_OUTCOMES[outcome]})",
-                                by_name=who, auto=True)
-                summary += f" → call again {_fmt_pkt(due)}"
-        elif outcome == "call_back":
-            try:
-                due = datetime.fromisoformat((data.get("callback_at") or "").replace("Z", "+00:00"))
-                if due.tzinfo is None:
-                    due = due.replace(tzinfo=PKT)
-            except ValueError:
-                return fail("Pick a call-back time")
-            create_followup(conv_id, order_id, "call", due, note="Customer asked to call back", by_name=who)
-            summary += f" → {_fmt_pkt(due)}"
+        followup_note = None
+        followup_last = False
+        if outcome in ("no_answer", "busy", "call_back"):
+            if order.get("stage") not in ("pending", "confirmed"):
+                return fail(f"This order is {order.get('stage')}.")
+            order, followup_note, followup_last = followup_record_miss(
+                order, staff, outcome, messaged=bool(data.get("messaged")))
+            summary += " → " + ("all follow-ups done" if followup_last else
+                                FOLLOWUP_STEPS[order.get("followup_step") or 1].lower()
+                                if outcome != "call_back" else "stays in follow-ups")
         elif outcome == "wrong_number":
             order = change_flags(order, add=["wrong_number"])
         if outcome in ("address_corrected", "confirmed", "confirmed_ready") and (data.get("address") or "").strip():
@@ -3058,6 +3141,8 @@ def order_action(order_id, staff):
             if is_bank_unpaid:
                 # Bank orders become confirmed only when the payment is verified.
                 summary += " — will send payment"
+                if order.get("followup_state") == "open":
+                    order = update_order(order_id, _followup_close_fields(order, "confirmed", who)) or order
             else:
                 order = set_order_stage(order, "confirmed", who, via="call")
                 order = change_flags(order, remove=["unreachable"])
@@ -3072,7 +3157,7 @@ def order_action(order_id, staff):
             summary += f" ({order.get('cancel_reason')})"
         # Every call result goes in the order's notes (the call history the
         # handler and admins read), with anything he typed underneath.
-        note_text = summary.replace(f"Call {num}: ", "📞 ", 1)
+        note_text = followup_note or summary.replace(f"Call {num}: ", "📞 ", 1)
         typed = (data.get("note") or "").strip()
         if typed and typed not in note_text:
             note_text += f"\n{typed}"
@@ -3081,7 +3166,12 @@ def order_action(order_id, staff):
         except Exception as e:
             log.warning(f"call note not saved for {num}: {e}")
         log_activity(staff, "call", summary, conversation_id=conv_id, order_id=order_id,
-                     meta={"outcome": outcome, "attempt": attempts})
+                     meta={"outcome": outcome, "attempt": attempts, "followup_step": order.get("followup_step"),
+                           "followup_state": order.get("followup_state")})
+        if followup_last:
+            warning = None
+            return jsonify({"success": True, "order": get_order(order_id) or order, "warning": warning,
+                            "followup_last": True}), 200
 
     elif action in ("confirm", "confirm_ready"):
         if is_bank_unpaid:
@@ -3095,6 +3185,36 @@ def order_action(order_id, staff):
             ok, err, order = _set_ready(order, staff)
             if not ok:
                 return fail(err)
+
+    elif action == "followup_message":
+        # Extra WhatsApp Business message during follow-up (no call).
+        if order.get("followup_state") != "open":
+            return fail("This order isn't in follow-ups.")
+        log_ = list(order.get("followup_log") or [])
+        log_.append(_fu_entry("message", "whatsapp", who, order.get("followup_step") or 1))
+        order = update_order(order_id, {"followup_log": log_}) or order
+        _add_note(staff, conv_id, order_id, "💬 Messaged on WhatsApp Business")
+        log_activity(staff, "followup", f"Messaged {num} on WhatsApp Business", conversation_id=conv_id,
+                     order_id=order_id)
+
+    elif action == "cancel_no_response":
+        if order.get("stage") not in ("pending", "confirmed"):
+            return fail(f"This order is {order.get('stage')}.")
+        step = order.get("followup_step") or 0
+        tried_day3 = order.get("followup_state") == "open" and step == 3 and \
+            any(e.get("kind") == "call" and e.get("day") == 3 for e in (order.get("followup_log") or []))
+        if not tried_day3 and not data.get("force"):
+            done = {0: "no follow-ups", 1: "only Day 1", 2: "only up to Day 2", 3: "Day 3 not called yet"}[step]
+            return fail(f"Follow-ups aren't finished ({done}). Cancel anyway?", 409)
+        if order.get("followup_state") != "open":
+            # Cancelled without ever entering follow-up: record it as one so it's counted.
+            order = update_order(order_id, {"followup_state": "open", "followup_step": step or 1,
+                                            "followup_started_at": now_utc().isoformat(),
+                                            "followup_started_by": who}) or order
+        order = set_order_stage(order, "cancelled", who, reason=NO_RESPONSE_REASON)
+        _add_note(staff, conv_id, order_id, f"✕ Cancelled: {NO_RESPONSE_REASON}")
+        log_activity(staff, "stage", f"Cancelled {num}: {NO_RESPONSE_REASON}", conversation_id=conv_id,
+                     order_id=order_id)
 
     elif action == "mark_ready":
         ok, err, order = _set_ready(order, staff)
@@ -3184,8 +3304,6 @@ def order_action(order_id, staff):
             return fail("There's no unverified bank payment on this order.")
         order = update_order(order_id, {"payment_status": "not_received"}) or order
         _set_chat_tag(conv_id, TEMPLATE_TAG_BANK_PENDING, only_from=(TEMPLATE_TAG_SCREENSHOT,))
-        create_followup(conv_id, order_id, "call", now_utc(), note="Payment not received — tell the customer, offer COD",
-                        by_name=who, auto=True)
         note = (data.get("note") or "").strip()
         _add_note(staff, conv_id, order_id, f"Payment NOT received for {num}" + (f": {note}" if note else ""))
         log_activity(staff, "payment", f"Payment not received for {num}", conversation_id=conv_id, order_id=order_id)
