@@ -120,9 +120,8 @@ def test_payment_not_received_goes_back_to_handler(client, db, shop):
     bank_order(db, id="b1", payment_status="screenshot_received")
     r = act(client, "b1", token="admin-token", action="payment_not_received", note="No credit in bank")
     assert r.status_code == 200
-    assert get_order(db, "b1")["payment_status"] == "not_received"
-    fu = [f for f in db.tables["followups"] if f["order_id"] == "b1" and f["done_at"] is None]
-    assert len(fu) == 1
+    assert get_order(db, "b1")["payment_status"] == "not_received"  # back in the handler's Bank list
+    assert any("NOT received" in n["body"] for n in db.tables["notes"])
 
 
 def test_bank_confirm_on_call_does_not_confirm_order(client, db, shop):

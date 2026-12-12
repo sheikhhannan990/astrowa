@@ -4,7 +4,7 @@ import { orderAction, importShopifyOrders, errorText } from '../utils/api'
 import OrderChatPane from '../components/OrderChatPane'
 import ConfirmDialog from '../components/ConfirmDialog'
 import {
-  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, workQueue, isOldForWork, ACTIVE_DAYS,
+  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, workQueue, isOldForWork, ACTIVE_DAYS, followupDueToday, pktDate,
 } from '../utils/workflow'
 import './views.css'
 import './work.css'
@@ -95,12 +95,11 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
     const older = (iso, ms) => iso && now - Date.parse(iso) > ms
     const groups = {
       untouched: { label: 'Not contacted for 24h+', hint: 'No call, note or follow-up yet', orders: [] },
-      overdue: { label: 'Follow-ups overdue 2h+', hint: 'Scheduled call not made', orders: [] },
+      skipped: { label: 'Follow-ups skipped', hint: 'In follow-up but not called for 2+ days', orders: [] },
       cancelled: { label: 'Cancellations not checked (24h+)', hint: 'Could be mistakes', orders: [] },
       notready: { label: 'Confirmed but not READY (24h+)', hint: 'Address not checked', orders: [] },
       notbooked: { label: 'READY but not booked (24h+)', hint: 'Check Shopify booking', orders: [] },
       shopify: { label: 'Shopify not updated', hint: 'A READY tag change failed — fix in Shopify', orders: [] },
-      unreachable: { label: 'Unreachable', hint: 'Decide: cancel or keep', orders: [] },
       old: { label: `Older open orders (${ACTIVE_DAYS}+ days)`, hint: 'Hidden from My work. Cancel the dead ones, or mark READY if they still need booking', orders: [] },
     }
     for (const o of openOrders) {
@@ -108,8 +107,7 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
       const q = workQueue(o, f, now)
       if (isOldForWork(o, q, now)) { groups.old.orders.push(o); continue }
       if ((o.flags || []).includes('shopify_sync_failed')) groups.shopify.orders.push(o)
-      if (q === 'unreachable') groups.unreachable.orders.push(o)
-      if (q === 'due' && older(f?.due_at, 2 * 3600000)) groups.overdue.orders.push(o)
+      if (q === 'followup' && o.followup_last_try_on && o.followup_last_try_on < pktDate(now - DAY)) groups.skipped.orders.push(o)
       if (q === 'cancelled' && older(o.stage_changed_at || o.order_created_at, DAY)) groups.cancelled.orders.push(o)
       if (q === 'check' && older(o.stage_changed_at || o.order_created_at, DAY)) groups.notready.orders.push(o)
       if (q === 'ready' && older(o.ready_at, DAY)) groups.notbooked.orders.push(o)
@@ -122,7 +120,7 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
 
   const handlerLast = people.find((p) => p.name !== 'System')?.last
   const readyCount = openOrders.filter((o) => o.ready && o.stage === 'confirmed').length
-  const overdueCount = flags.find(([k]) => k === 'overdue')?.[1].orders.length || 0
+  const followupsLeft = openOrders.filter((o) => followupDueToday(o, now)).length
   const untouchedCount = flags.find(([k]) => k === 'untouched')?.[1].orders.length || 0
 
   async function runAction(order, action, body, okText) {
@@ -180,7 +178,7 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
         <div className="td-kpis">
           <Kpi tone="warn" value={toVerify.length} label="Payments to verify" />
           <Kpi tone="bank" value={bankPending.length} label="Bank pending" />
-          <Kpi tone="bad" value={overdueCount} label="Follow-ups overdue" />
+          <Kpi tone="bad" value={followupsLeft} label="Follow-ups left today" />
           <Kpi tone="bad" value={untouchedCount} label="Not contacted 24h+" />
           <Kpi tone="good" value={readyCount} label="Ready to book" />
           <Kpi tone="neutral" value={handlerLast ? `${formatAge(handlerLast, now)} ago` : '—'} label="Last team activity" />
