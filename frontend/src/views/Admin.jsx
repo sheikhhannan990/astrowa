@@ -426,11 +426,13 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
                     <span className="ac-time">{time(r.created_at)}</span>
                     <span className="ac-actor">{r.actor_name || 'System'}</span>
                     <span className={`ac-kind ac-kind-${r.kind}`}>{KIND_LABELS[r.kind] || r.kind}</span>
-                    <span className="ac-summary">
-                      {r.kind === 'address' && r.meta?.new
-                        ? <>{(r.summary || '').replace(/^Updated address for /, '')}: <s>{r.meta.old || '—'}</s> → <b>{r.meta.new}</b></>
-                        : r.summary}
-                    </span>
+                    {r.kind === 'address' && (r.meta?.new || r.meta?.changes) ? (
+                      <span className="ac-summary ac-addr">
+                        <span className="ac-addr-title">{(r.summary || '').replace(/^Updated address for /, 'Address · ')}</span>
+                        <span className="ac-addr-line"><em>Before</em>{r.meta.old || 'not recorded'}</span>
+                        <span className="ac-addr-line is-new"><em>After</em>{r.meta.new || Object.values(r.meta.changes || {}).filter(Boolean).join(', ')}</span>
+                      </span>
+                    ) : <span className="ac-summary">{r.summary}</span>}
                   </button>
                 )
               })}

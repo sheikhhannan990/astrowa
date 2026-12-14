@@ -247,3 +247,12 @@
 @media (max-width: 900px) {
   .ad-stat.is-wide { grid-column: span 1; }
 }
+
+/* Address log: before / after, never cut off */
+.ac-entry:has(.ac-addr) { align-items: flex-start; }
+.ac-addr { white-space: normal; display: grid; gap: 3px; }
+.ac-addr-title { font-weight: 600; color: var(--wa-text-primary); }
+.ac-addr-line { display: grid; grid-template-columns: 52px 1fr; gap: 8px; line-height: 1.4; color: var(--wa-text-secondary); white-space: pre-line; }
+.ac-addr-line em { font-style: normal; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: var(--wa-text-muted); padding-top: 2px; }
+.ac-addr-line.is-new { color: var(--wa-text-primary); }
+.ac-addr-line.is-new em { color: #00704f; }
