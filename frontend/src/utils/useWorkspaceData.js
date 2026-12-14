@@ -25,10 +25,14 @@ function applyChange(list, payload, sort) {
   return sort ? next.sort(sort) : next
 }
 
-// Orders that still need work, whatever day they were placed.
+// Orders that still need work, whatever day they were placed (archived ones
+// too, so they can be searched and come back).
 export function isOpenOrder(o) {
   return o.stage === 'pending' || o.stage === 'confirmed' || (o.stage === 'cancelled' && o.cancel_review_needed)
+    || o.pull_status === 'to_pull' || (o.stage === 'shipped' && !!o.booked_reply_at)
 }
+
+const SHIFT_DAYS = 35
 
 function mergeById(a, b) {
   const map = new Map()
@@ -44,6 +48,7 @@ export default function useWorkspaceData() {
   const [recentOrders, setRecentOrders] = useState([])
   const [openRows, setOpenRows] = useState([])
   const [followups, setFollowups] = useState([])
+  const [shifts, setShifts] = useState([])
   const [config, setConfig] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -75,7 +80,7 @@ export default function useWorkspaceData() {
           .range(from, to)),
       fetchPaged((from, to) =>
         supabase.from('orders').select('*')
-          .or('stage.in.(pending,confirmed),cancel_review_needed.eq.true')
+          .or('stage.in.(pending,confirmed),cancel_review_needed.eq.true,pull_status.eq.to_pull,booked_reply_at.not.is.null')
           .order('order_created_at', { ascending: true })
           .range(from, to)),
     ])
@@ -90,10 +95,19 @@ export default function useWorkspaceData() {
     setFollowups(rows)
   }, [])
 
+  // Shifts (attendance). Missing table (before the SQL is run) = no shifts.
+  const fetchShifts = useCallback(async () => {
+    const since = new Date(Date.now() - SHIFT_DAYS * 86400000).toISOString()
+    const { data, error: err } = await supabase.from('shifts').select('*')
+      .gte('started_at', since).order('started_at', { ascending: false }).limit(500)
+    if (err) { console.warn('shifts:', err.message); setShifts([]); return }
+    setShifts(data || [])
+  }, [])
+
   const refreshAll = useCallback(async ({ silent = false } = {}) => {
     try {
       if (!silent) setLoading(true)
-      await Promise.all([fetchConversations(), fetchOrders(), fetchFollowups()])
+      await Promise.all([fetchConversations(), fetchOrders(), fetchFollowups(), fetchShifts()])
       setError(null)
     } catch (err) {
       console.error('Failed to load workspace data:', err)
@@ -101,7 +115,7 @@ export default function useWorkspaceData() {
     } finally {
       setLoading(false)
     }
-  }, [fetchConversations, fetchOrders, fetchFollowups])
+  }, [fetchConversations, fetchOrders, fetchFollowups, fetchShifts])
 
   useEffect(() => {
     refreshAll()
@@ -123,6 +137,8 @@ export default function useWorkspaceData() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, onOrder)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'followups' },
         (p) => setFollowups((prev) => applyChange(prev, p).filter((f) => !f.done_at)))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'shifts' },
+        (p) => setShifts((prev) => applyChange(prev, p).sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))))
       .subscribe((status) => {
         // Full refresh on every (re)connect so nothing is missed.
         if (status === 'SUBSCRIBED') refreshAll({ silent: true })
@@ -163,7 +179,7 @@ export default function useWorkspaceData() {
   const dueCount = useMemo(() => openOrders.filter((o) => followupDueToday(o, now)).length, [openOrders, now])
 
   return {
-    conversations, orders, openOrders, followups, followupsByOrder, dueCount, now,
+    conversations, orders, openOrders, followups, followupsByOrder, dueCount, now, shifts, setShifts,
     config, loading, error, refreshAll, patchConversation, upsertOrder,
   }
 }

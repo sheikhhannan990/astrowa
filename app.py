@@ -1300,6 +1300,7 @@ def log_incoming_message(payload, message):
     supabase.table("conversations").update(update_payload).eq("id", conversation["id"]).execute()
 
     mark_customer_replied(conversation, message_type, body)
+    customer_reply_effects(conversation, message_type, body)
     if is_confirm_intent or is_cancel_intent:
         try:
             order = current_order_for_conversation(conversation["id"])
@@ -2535,6 +2536,98 @@ def followup_record_miss(order, staff, result, messaged=False):
         last = True
     return update_order(order["id"], fields) or dict(order, **fields), text, last
 
+# ---------- Boxes ----------
+# Every order sits in exactly one box. The handler empties Pending; each
+# action moves an order to another box. Mirrors orderBox() in the frontend.
+BOX_LABELS = {"pending": "Pending", "ready": "Ready to book", "followups": "Follow-ups",
+              "screenshot": "Screenshot received", "cancelled": "Cancelled", "archive": "Archive"}
+BOOKED_REPLY_HOURS = 48     # a customer message this soon after booking may be a late cancellation
+
+
+def order_box(order):
+    o = order or {}
+    stage = o.get("stage")
+    if stage == "cancelled":
+        return "cancelled"
+    if stage == "shipped":
+        return "pending" if o.get("booked_reply_at") else None
+    if stage not in ("pending", "confirmed"):
+        return None
+    if o.get("archived_at"):
+        return "archive"
+    if stage == "confirmed" and o.get("ready"):
+        return "ready"
+    if o.get("payment_method") == "bank" and o.get("payment_status") == "screenshot_received" and stage == "pending":
+        return "screenshot"
+    if o.get("followup_state") == "open":
+        return "followups"
+    return "pending"
+
+
+def log_cleared(staff, before, after):
+    """Record that an order left Pending (admins count "cleared from Pending")."""
+    try:
+        if order_box(before) != "pending":
+            return
+        to = order_box(after)
+        if to == "pending":
+            return
+        num = (after or before).get("order_number")
+        log_activity(staff, "cleared", f"Cleared {num} from Pending → {BOX_LABELS.get(to, to or 'closed')}",
+                     conversation_id=(after or before).get("conversation_id"), order_id=(after or before).get("id"),
+                     meta={"to": to or "closed"})
+    except Exception as e:
+        log.warning(f"log_cleared failed: {e}")
+
+
+_REPLY_TYPES = {"text", "button", "interactive", "image", "audio", "voice", "video", "document"}
+
+
+def customer_reply_effects(conversation, message_type, body):
+    """A customer wrote to us. Their latest order:
+      - archived → back to Pending ("Back from archive");
+      - cancelled for no response → reopened to Pending (they never said no);
+      - booked in the last 2 days → "Booked · replied" in Pending (may be a late cancellation).
+    Never raises: it must not break message logging."""
+    try:
+        if message_type not in _REPLY_TYPES:
+            return None
+        order = current_order_for_conversation(conversation.get("id"))
+        if not order:
+            return None
+        num = order.get("order_number")
+        stage = order.get("stage")
+        system = {"name": "Customer"}
+        if order.get("archived_at") and stage in ("pending", "confirmed"):
+            update_order(order["id"], {"archived_at": None, "archived_by": None,
+                                       "back_from_archive_at": now_utc().isoformat()})
+            log_activity(system, "archive", f"{num} back from archive: customer replied",
+                         conversation_id=order.get("conversation_id"), order_id=order["id"])
+            return "back_from_archive"
+        if stage == "cancelled" and order.get("cancel_reason") == NO_RESPONSE_REASON:
+            updated = set_order_stage(order, "pending", "Customer")
+            update_order(updated["id"], {"back_from_archive_at": now_utc().isoformat()})
+            log_activity(system, "archive", f"{num} back to Pending: customer replied after “{NO_RESPONSE_REASON}”",
+                         conversation_id=order.get("conversation_id"), order_id=order["id"])
+            return "back_from_no_response"
+        if stage == "shipped" and not order.get("booked_reply_at"):
+            if message_type == "text" and is_ack_message(body):
+                return None
+            changed = order.get("stage_changed_at")
+            try:
+                shipped_at = datetime.fromisoformat(str(changed).replace("Z", "+00:00")) if changed else None
+            except ValueError:
+                shipped_at = None
+            if shipped_at and now_utc() - shipped_at <= timedelta(hours=BOOKED_REPLY_HOURS):
+                update_order(order["id"], {"booked_reply_at": now_utc().isoformat()})
+                log_activity(system, "booked_reply", f"Customer wrote about booked order {num}",
+                             conversation_id=order.get("conversation_id"), order_id=order["id"])
+                return "booked_reply"
+    except Exception as e:
+        log.warning(f"customer_reply_effects failed: {e}")
+    return None
+
+
 # ---------- Shopify sync (READY tag, paid, address) ----------
 
 def _resolve_shopify_id(order):
@@ -2727,6 +2820,13 @@ def set_order_stage(order, stage, by_name, via=None, reason=None, sync_conversat
         if stage != "shipped":
             _remove_ready_tag_quietly(order, by_name)
     fields["cancel_review_needed"] = bool(review) if stage == "cancelled" else False
+    if order.get("archived_at") and stage != order.get("stage"):
+        # Any real change (customer confirmed, cancelled, shipped…) takes it out of the archive.
+        fields.update(archived_at=None, archived_by=None)
+        if stage in ("pending", "confirmed"):
+            fields["back_from_archive_at"] = now_utc().isoformat()
+    if stage == "cancelled" or stage in ("pending", "confirmed"):
+        fields["booked_reply_at"] = None
     if stage == "confirmed":
         fields["confirmed_via"] = via or "manual"
         fields["cancel_reason"] = None
@@ -2986,6 +3086,74 @@ def me(staff):
     return jsonify({"success": True, "staff": safe}), 200
 
 
+# ---------- Shifts (attendance) ----------
+
+def _parse_ts(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
+    except ValueError:
+        return None
+
+
+def _last_activity_on_shift_day(staff_id, started_at):
+    """Their last recorded action on the day a shift started (end time for a
+    shift they forgot to end)."""
+    start = _parse_ts(started_at)
+    if not start:
+        return None
+    day_end = datetime.combine(start.astimezone(PKT).date() + timedelta(days=1), datetime.min.time(), tzinfo=PKT)
+    rows = (
+        supabase.table("activity").select("created_at").eq("actor_id", staff_id)
+        .gte("created_at", start.isoformat()).lt("created_at", day_end.astimezone(timezone.utc).isoformat())
+        .order("created_at", desc=True).limit(1).execute()
+    ).data or []
+    return rows[0]["created_at"] if rows else None
+
+
+def _open_shifts(staff_id):
+    return (
+        supabase.table("shifts").select("*").eq("staff_id", staff_id).is_("ended_at", "null")
+        .order("started_at", desc=True).execute()
+    ).data or []
+
+
+@app.route("/shifts/start", methods=["POST", "OPTIONS"])
+@require_staff()
+def shift_start(staff):
+    staff_id = staff.get("user_id")
+    if not staff_id:
+        return jsonify({"success": False, "error": "Sign in first."}), 400
+    today = pkt_today()
+    for row in _open_shifts(staff_id):
+        started = _parse_ts(row.get("started_at"))
+        if started and started.astimezone(PKT).date() == today:
+            return jsonify({"success": True, "shift": row, "already": True}), 200
+        # Forgot End shift on an earlier day: their last action that day is the end.
+        end = _last_activity_on_shift_day(staff_id, row.get("started_at")) or row.get("started_at")
+        supabase.table("shifts").update({"ended_at": end, "ended_auto": True}).eq("id", row["id"]).execute()
+    rows = supabase.table("shifts").insert({
+        "staff_id": staff_id, "staff_name": staff.get("name") or "Staff", "started_at": now_utc().isoformat(),
+    }).execute().data or []
+    log_activity(staff, "shift", "Started shift")
+    return jsonify({"success": True, "shift": rows[0] if rows else None}), 201
+
+
+@app.route("/shifts/end", methods=["POST", "OPTIONS"])
+@require_staff()
+def shift_end(staff):
+    staff_id = staff.get("user_id")
+    open_rows = _open_shifts(staff_id) if staff_id else []
+    if not open_rows:
+        return jsonify({"success": False, "error": "You haven't started a shift."}), 400
+    raw = (request.get_json(silent=True) or {}).get("summary") or {}
+    summary = {str(k)[:40]: int(v) for k, v in raw.items() if isinstance(v, (int, float))} if isinstance(raw, dict) else {}
+    row = (supabase.table("shifts").update({"ended_at": now_utc().isoformat(), "ended_auto": False, "summary": summary})
+           .eq("id", open_rows[0]["id"]).execute().data or [None])[0]
+    left = summary.get("pending", 0)
+    log_activity(staff, "shift", "Ended shift" + (f" · left {left} in Pending" if summary else ""), meta=summary or None)
+    return jsonify({"success": True, "shift": row}), 200
+
+
 @app.route("/config", methods=["GET", "OPTIONS"])
 @require_staff()
 def workflow_config(staff):
@@ -3073,7 +3241,12 @@ def order_action(order_id, staff):
       mark_ready      —                      (Shopify READY tag)
       unready         reason?
       edit_address    address1, address2?, city?   (saved to Shopify too)
-      cancel          reason                 (customer cancelled; Shopify untouched)
+      cancel          reason                 (customer cancelled; Shopify untouched). A booked
+                                             (shipped) order goes to "Pull before dispatch"
+      pulled          —                      (cancelled-after-booking parcel taken out)
+      booked_reply_done —                    (customer wrote after booking, not a cancellation)
+      archive         —                      (back to the archive)
+      unarchive       —                      (move an archived order back to Pending)
       cancel_checked  reason?                (handler checked a customer cancellation)
       reopen          —                      (back to pending)
       returned        —
@@ -3095,6 +3268,7 @@ def order_action(order_id, staff):
     conv_id = order.get("conversation_id")
     warning = None
     is_bank_unpaid = order.get("payment_method") == "bank" and order.get("payment_status") != "paid"
+    before = dict(order)
 
     def fail(message, status=400):
         return jsonify({"success": False, "error": message, "order": get_order(order_id) or order}), status
@@ -3121,7 +3295,9 @@ def order_action(order_id, staff):
         summary = f"Call {num}: {CALL_OUTCOMES[outcome]} (attempt {attempts})"
         followup_note = None
         followup_last = False
-        if outcome in ("no_answer", "busy", "call_back"):
+        if outcome in ("no_answer", "busy", "call_back", "wrong_number"):
+            if outcome == "wrong_number":
+                order = change_flags(order, add=["wrong_number"])
             if order.get("stage") not in ("pending", "confirmed"):
                 return fail(f"This order is {order.get('stage')}.")
             order, followup_note, followup_last = followup_record_miss(
@@ -3129,8 +3305,6 @@ def order_action(order_id, staff):
             summary += " → " + ("all follow-ups done" if followup_last else
                                 FOLLOWUP_STEPS[order.get("followup_step") or 1].lower()
                                 if outcome != "call_back" else "stays in follow-ups")
-        elif outcome == "wrong_number":
-            order = change_flags(order, add=["wrong_number"])
         if outcome in ("address_corrected", "confirmed", "confirmed_ready") and (data.get("address") or "").strip():
             ok, err, order = _apply_address_edit(order, {"address1": data["address"].strip()}, staff)
             if not ok:
@@ -3170,6 +3344,7 @@ def order_action(order_id, staff):
                            "followup_state": order.get("followup_state")})
         if followup_last:
             warning = None
+            log_cleared(staff, before, get_order(order_id) or order)
             return jsonify({"success": True, "order": get_order(order_id) or order, "warning": warning,
                             "followup_last": True}), 200
 
@@ -3234,10 +3409,49 @@ def order_action(order_id, staff):
 
     elif action == "cancel":
         reason = (data.get("reason") or "").strip() or "Other"
-        if order.get("stage") in ("shipped", "delivered", "returned"):
-            return fail("This order is already shipped.")
+        if order.get("stage") in ("delivered", "returned"):
+            return fail(f"This order is already {order.get('stage')}.")
+        if order.get("stage") == "cancelled":
+            return fail("This order is already cancelled.")
+        booked = order.get("stage") == "shipped"
         order = set_order_stage(order, "cancelled", who, reason=reason)
-        log_activity(staff, "stage", f"Customer cancelled {num} ({reason})", conversation_id=conv_id, order_id=order_id)
+        if booked:
+            # Already booked with PostEx: the parcel must be pulled before dispatch.
+            order = update_order(order_id, {"pull_status": "to_pull", "pulled_at": None, "pulled_by": None}) or order
+            _add_note(staff, conv_id, order_id, f"✕ Cancelled after booking ({reason}) → pull the parcel before dispatch"
+                      + (f" · {order.get('tracking_number')}" if order.get("tracking_number") else ""))
+        log_activity(staff, "stage", f"Customer cancelled {num} ({reason})" + (" after booking → pull before dispatch" if booked else ""),
+                     conversation_id=conv_id, order_id=order_id, meta={"after_booking": booked, "reason": reason})
+
+    elif action == "pulled":
+        if order.get("pull_status") != "to_pull":
+            return fail("This order isn't waiting to be pulled.")
+        order = update_order(order_id, {"pull_status": "pulled", "pulled_at": now_utc().isoformat(), "pulled_by": who}) or order
+        _add_note(staff, conv_id, order_id, "📦 Parcel pulled from dispatch")
+        log_activity(staff, "dispatch", f"Pulled {num} from dispatch (cancelled after booking)",
+                     conversation_id=conv_id, order_id=order_id)
+
+    elif action == "booked_reply_done":
+        if not order.get("booked_reply_at"):
+            return fail("Nothing to check on this order.")
+        order = update_order(order_id, {"booked_reply_at": None}) or order
+        log_activity(staff, "booked_reply", f"Checked customer's message on booked order {num}: not a cancellation",
+                     conversation_id=conv_id, order_id=order_id)
+
+    elif action == "archive":
+        if order.get("stage") not in ("pending", "confirmed") or order.get("ready"):
+            return fail("Only open orders that aren't READY can go to the archive.")
+        order = update_order(order_id, {"archived_at": now_utc().isoformat(), "archived_by": who,
+                                        "back_from_archive_at": None}) or order
+        log_activity(staff, "archive", f"Moved {num} back to the archive", conversation_id=conv_id, order_id=order_id)
+
+    elif action == "unarchive":
+        if not order.get("archived_at"):
+            return fail("This order isn't archived.")
+        order = update_order(order_id, {"archived_at": None, "archived_by": None,
+                                        "back_from_archive_at": now_utc().isoformat()}) or order
+        log_activity(staff, "archive", f"Moved {num} from the archive back to Pending", conversation_id=conv_id,
+                     order_id=order_id)
 
     elif action == "cancel_checked":
         if order.get("stage") != "cancelled":
@@ -3341,7 +3555,14 @@ def order_action(order_id, staff):
     else:
         return fail(f"Unknown action '{action}'")
 
-    return jsonify({"success": True, "order": get_order(order_id) or order, "warning": warning}), 200
+    final = get_order(order_id) or order
+    log_cleared(staff, before, final)
+    return jsonify({"success": True, "order": final, "warning": warning}), 200
+
+
+def _address_text(addr):
+    a = addr or {}
+    return ", ".join(x for x in [a.get("address1"), a.get("address2"), a.get("city")] if x)
 
 
 def _apply_address_edit(order, data, staff):
@@ -3358,6 +3579,7 @@ def _apply_address_edit(order, data, staff):
         return False, "Nothing to change.", order
     who = (staff or {}).get("name") or "Staff"
     warning = None
+    old_address = dict(order.get("shipping_address") or {})
     if shopify_admin.configured():
         try:
             shopify_admin.update_shipping_address(_resolve_shopify_id(order), changes)
@@ -3383,7 +3605,8 @@ def _apply_address_edit(order, data, staff):
             log.warning(f"conversation address sync failed: {e}")
     log_activity(staff or {"name": who}, "address", f"Updated address for {order['order_number']}"
                  + ("" if warning else " (Shopify updated)"),
-                 conversation_id=conv_id, order_id=order["id"], meta={"changes": changes})
+                 conversation_id=conv_id, order_id=order["id"],
+                 meta={"changes": changes, "old": _address_text(old_address), "new": _address_text(address)})
     return True, warning, updated
 
 
@@ -3534,7 +3757,9 @@ def upload_payment_screenshot(order_id, staff):
         "uploaded_by_name": staff.get("name"),
     }).execute().data or [None])[0]
     _screenshot_received(order, staff, "uploaded")
-    return jsonify({"success": True, "order": get_order(order_id) or order, "screenshot": row}), 201
+    final = get_order(order_id) or order
+    log_cleared(staff, order, final)
+    return jsonify({"success": True, "order": final, "screenshot": row}), 201
 
 
 # ---------- Chats: mark read ----------

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import OrderChatPane from '../components/OrderChatPane'
 import FollowupTracker from '../components/FollowupTracker'
 import {
-  FOLLOWUP_STEPS, followupDueToday, followupTriedToday, followupSummary, pktDate, formatPkt, money,
+  FOLLOWUP_STEPS, followupDueToday, orderBox, followupTriedToday, followupSummary, pktDate, formatPkt, money,
 } from '../utils/workflow'
 import './views.css'
 import './followups.css'
@@ -43,7 +43,7 @@ export default function Followups({ data, isMobileView, onChatOpenChange }) {
 
   // Today: what was on his list and how much is done.
   const todayStats = useMemo(() => {
-    const open = all.filter((o) => o.followup_state === 'open')
+    const open = all.filter((o) => o.followup_state === 'open' && orderBox(o) === 'followups')
     const left = open.filter((o) => followupDueToday(o, now))
     const doneToday = all.filter((o) => followupTriedToday(o, now))
     const byStep = [3, 2, 1].map((s) => ({ step: s, left: left.filter((o) => (o.followup_step || 1) === s).length }))
@@ -58,7 +58,7 @@ export default function Followups({ data, isMobileView, onChatOpenChange }) {
   const inPeriod = (o) => o.followup_closed_at && pktDate(Date.parse(o.followup_closed_at)) >= since
 
   const lists = useMemo(() => ({
-    open: all.filter((o) => o.followup_state === 'open')
+    open: all.filter((o) => o.followup_state === 'open' && orderBox(o) === 'followups')
       .sort((a, b) => (b.followup_step || 1) - (a.followup_step || 1) || Date.parse(a.followup_started_at) - Date.parse(b.followup_started_at)),
     confirmed: all.filter((o) => o.followup_state === 'confirmed' && inPeriod(o)),
     cancelled: all.filter((o) => o.followup_state === 'cancelled' && inPeriod(o)),
