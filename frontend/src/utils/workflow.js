@@ -464,5 +464,10 @@ export function followupMessage(order, config) {
 // wa.me link with the follow-up message for this order (plain chat if none fits).
 export function followupLink(phone, order, config) {
   const msg = followupMessage(order, config)
-  return { href: whatsappLink(phone, msg?.text), title: msg ? `Opens WhatsApp Business with the ${msg.label} message` : 'Open in WhatsApp Business' }
+  const button = { address: 'WhatsApp: ask for full address', confirm: 'WhatsApp: ask to confirm', bank: 'WhatsApp: bank details' }
+  return {
+    href: whatsappLink(phone, msg?.text),
+    title: msg ? `Opens WhatsApp Business with the ${msg.label} message ready to send` : 'Open in WhatsApp Business',
+    label: msg ? button[msg.kind] : 'WhatsApp',
+  }
 }

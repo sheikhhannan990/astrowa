@@ -7,7 +7,7 @@ import { orderAction, startShift, endShift, errorText } from '../utils/api'
 import { useBoxes, countTypes } from '../utils/boxes'
 import {
   PAYMENT_LABELS, FLAG_LABELS, PENDING_TYPES, BOX_LABELS, DEFAULT_CANCEL_REASONS, NO_RESPONSE_REASON,
-  pendingType, orderBox, formatAge, formatPkt, followupLink, phoneForDialing, money, formatAddressLines,
+  pendingType, orderBox, formatAge, formatPkt, phoneForDialing, money, formatAddressLines,
   pktDate, isLateStart,
 } from '../utils/workflow'
 import './views.css'
@@ -514,20 +514,16 @@ function OrderLine({ order, mode, now, isOpen, onOpen, onUpdated, compact, isNew
       <div className="dp-row-side" onClick={(e) => e.stopPropagation()}>
         <span className="dp-amount">{money(order.total)}</span>
         <div className="dp-actions">
-          <RowButtons mode={mode} type={type} order={order} busy={busy} run={run} noAnswer={noAnswer} setAsk={setAsk} go={go} config={config} />
+          <RowButtons mode={mode} type={type} order={order} busy={busy} run={run} noAnswer={noAnswer} setAsk={setAsk} go={go} />
         </div>
       </div>
     </li>
   )
 }
 
-function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go, config }) {
+// WhatsApp lives inside the open order (with the ready message), not on the rows.
+function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go }) {
   const call = <a className="dp-btn dp-btn-soft" href={`tel:${phoneForDialing(order.phone)}`}>📞 Call</a>
-  const notOnWa = (order.flags || []).includes('not_on_whatsapp')
-  const waLink = followupLink(order.phone, order, config)
-  const wa = !notOnWa && (
-    <a className="dp-btn dp-btn-soft" href={waLink.href} target="_blank" rel="noreferrer" title={waLink.title}>💬 WhatsApp</a>
-  )
   const openBtn = <button type="button" className="dp-btn" onClick={go}>Open</button>
   const saving = busy ? 'Saving…' : null
   if (mode === 'pending') {
@@ -546,14 +542,14 @@ function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go, config
         <>
           <button type="button" className="dp-btn dp-btn-ready" disabled={busy}
             onClick={(e) => run(e, 'mark_ready', {}, "Couldn't mark READY. Open the order to see why.")}>{saving || '✓ Mark READY'}</button>
-          {wa}{openBtn}
+          {openBtn}
         </>
       )
     }
     if (type === 'bank') {
       return (
         <>
-          {wa}
+          {call}
           <button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, true)}>{saving || '📵 No answer · messaged'}</button>
           {openBtn}
         </>
@@ -562,7 +558,6 @@ function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go, config
     return (
       <>
         {call}
-        {wa}
         <button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, type !== 'notwa')}
           title={type === 'notwa' ? undefined : "Didn't pick up, and you messaged them on WhatsApp Business"}>
           {saving || (type === 'notwa' ? '📵 No answer' : '📵 No answer · messaged')}
@@ -572,7 +567,7 @@ function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go, config
     )
   }
   if (mode === 'followup') {
-    return (<>{call}{wa}<button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, false)}>{saving || '📵 No answer'}</button>{openBtn}</>)
+    return (<>{call}<button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, false)}>{saving || '📵 No answer'}</button>{openBtn}</>)
   }
   if (mode === 'pull') {
     return (<><button type="button" className="dp-btn dp-btn-primary" disabled={busy} onClick={(e) => run(e, 'pulled')}>{saving || '✓ Pulled'}</button>{openBtn}</>)

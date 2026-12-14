@@ -252,8 +252,10 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             {/* Contact */}
             <div className="op-actions">
               <a className="op-btn op-btn-call" href={`tel:${phoneForDialing(conversation.phone)}`}>📞 Call</a>
-              <a className="op-btn op-btn-wa" href={followupLink(conversation.phone, order, config).href} target="_blank" rel="noreferrer"
-                title={followupLink(conversation.phone, order, config).title}>💬 WhatsApp</a>
+              {!(order.flags || []).includes('not_on_whatsapp') && (() => {
+                const wa = followupLink(conversation.phone, order, config)
+                return <a className="op-btn op-btn-wa" href={wa.href} target="_blank" rel="noreferrer" title={wa.title}>💬 {wa.label}</a>
+              })()}
             </div>
 
             {order.archived_at && open && (
