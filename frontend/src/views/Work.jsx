@@ -7,7 +7,7 @@ import { orderAction, startShift, endShift, errorText } from '../utils/api'
 import { useBoxes, countTypes } from '../utils/boxes'
 import {
   PAYMENT_LABELS, FLAG_LABELS, PENDING_TYPES, BOX_LABELS, DEFAULT_CANCEL_REASONS, NO_RESPONSE_REASON,
-  pendingType, orderBox, formatAge, formatPkt, whatsappLink, phoneForDialing, money, formatAddressLines,
+  pendingType, orderBox, formatAge, formatPkt, phoneForDialing, money, formatAddressLines,
   pktDate, isLateStart,
 } from '../utils/workflow'
 import './views.css'
@@ -479,9 +479,13 @@ function OrderLine({ order, mode, now, isOpen, onOpen, onUpdated, compact, isNew
           </div>
         )}
         {inFollowup && <FollowupTracker order={order} />}
-        {(note || warnings.length > 0 || err) && (
+        {(note || warnings.length > 0 || err || (mode === 'pending' && order.back_from_archive_at)) && (
           <div className="dp-row-line3">
             {note && <span>{note}</span>}
+            {mode === 'pending' && order.back_from_archive_at && (
+              <button type="button" className="op-link" disabled={busy} title="The customer's message wasn't about this order"
+                onClick={(e) => run(e, 'archive')}>↩ Not about this order? Back to archive</button>
+            )}
             {warnings.length > 0 && <span className="dp-warn">⚠ {warnings.join(' · ')}</span>}
             {err && <span className="dp-err">{err}</span>}
           </div>
@@ -517,6 +521,7 @@ function OrderLine({ order, mode, now, isOpen, onOpen, onUpdated, compact, isNew
   )
 }
 
+// WhatsApp lives inside the open order (with the ready message), not on the rows.
 function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go }) {
   const call = <a className="dp-btn dp-btn-soft" href={`tel:${phoneForDialing(order.phone)}`}>📞 Call</a>
   const openBtn = <button type="button" className="dp-btn" onClick={go}>Open</button>
@@ -532,25 +537,21 @@ function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go }) {
         </>
       )
     }
-    const back = order.back_from_archive_at && (
-      <button type="button" className="dp-btn" disabled={busy} title="The message wasn't about this order"
-        onClick={(e) => run(e, 'archive')}>↩ Back to archive</button>
-    )
     if (type === 'confirmed') {
       return (
         <>
           <button type="button" className="dp-btn dp-btn-ready" disabled={busy}
             onClick={(e) => run(e, 'mark_ready', {}, "Couldn't mark READY. Open the order to see why.")}>{saving || '✓ Mark READY'}</button>
-          {back}{openBtn}
+          {openBtn}
         </>
       )
     }
     if (type === 'bank') {
       return (
         <>
-          <a className="dp-btn dp-btn-soft" href={whatsappLink(order.phone)} target="_blank" rel="noreferrer">💬 WhatsApp</a>
+          {call}
           <button type="button" className="dp-btn dp-btn-warn" disabled={busy} onClick={(e) => noAnswer(e, true)}>{saving || '📵 No answer · messaged'}</button>
-          {back}{openBtn}
+          {openBtn}
         </>
       )
     }
@@ -561,7 +562,7 @@ function RowButtons({ mode, type, order, busy, run, noAnswer, setAsk, go }) {
           title={type === 'notwa' ? undefined : "Didn't pick up, and you messaged them on WhatsApp Business"}>
           {saving || (type === 'notwa' ? '📵 No answer' : '📵 No answer · messaged')}
         </button>
-        {back}{openBtn}
+        {openBtn}
       </>
     )
   }

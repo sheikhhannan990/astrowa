@@ -58,6 +58,13 @@ WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 # Convert literal \n (which python-dotenv passes through verbatim) into real
 # newlines so the inbox renders the details on multiple lines.
 BANK_DETAILS_TEXT = (os.getenv("BANK_DETAILS_TEXT") or "").strip().replace("\\n", "\n")
+# Shown to customers in quick replies and the WhatsApp Business follow-up messages.
+BANK_ACCOUNT_TEXT = (
+    "Account Title: SHEIKH ARHAM SHAHZAD\n"
+    "Bank: Bank AL Habib\n"
+    "Account Number: 00070095063871013\n"
+    "IBAN: PK57BAHL0007009506387101"
+)
 
 # Optional: discount in Rs. deducted from the order total when the customer
 # pays by Bank Deposit. Encoded into the template's amount variable so the
@@ -1967,11 +1974,11 @@ _DEFAULT_QUICK_REPLIES = [
     },
     {
         "title": "Advance payment (refused order)",
-        "body": "We noticed that your previous order was not received at the time of delivery. To process this new order, we kindly require an advance payment of PKR 200.\n\nBank details:\nAccount Title: SHEIKH ARHAM SHAHZAD\nBank: Bank AL Habib\nAccount Number: 00070095063871013\nIBAN: PK57BAHL0007009506387101\n\nKindly share the transaction screenshot here once the payment is done. Thank you for your understanding.",
+        "body": "We noticed that your previous order was not received at the time of delivery. To process this new order, we kindly require an advance payment of PKR 200.\n\nBank details:\n" + BANK_ACCOUNT_TEXT + "\n\nKindly share the transaction screenshot here once the payment is done. Thank you for your understanding.",
     },
     {
         "title": "Bank details",
-        "body": "Please find our bank details below:\n\nAccount Title: SHEIKH ARHAM SHAHZAD\nBank: Bank AL Habib\nAccount Number: 00070095063871013\nIBAN: PK57BAHL0007009506387101\n\nKindly share a screenshot here once the payment has been made.",
+        "body": "Please find our bank details below:\n\n" + BANK_ACCOUNT_TEXT + "\n\nKindly share a screenshot here once the payment has been made.",
     },
     {
         "title": "Refund & warranty policy",
@@ -3183,6 +3190,7 @@ def workflow_config(staff):
         "shopify_connected": shopify_admin.configured(),
         "ready_tag": shopify_admin.READY_TAG,
         "bank_deposit_discount": BANK_DEPOSIT_DISCOUNT,
+        "bank_account_text": BANK_ACCOUNT_TEXT,
         "auth_required": AUTH_REQUIRED,
     }), 200
 

@@ -4,7 +4,7 @@ import { supabase, signedUrl } from '../utils/supabaseClient'
 import { useIsAdmin } from '../utils/staffContext'
 import {
   STAGE_LABELS, FLAG_LABELS, PAYMENT_LABELS, DEFAULT_CANCEL_REASONS,
-  formatPkt, phoneForDialing, deliveryDays, whatsappLink, formatAddressLines, money,
+  formatPkt, phoneForDialing, deliveryDays, followupLink, formatAddressLines, money,
   FOLLOWUP_STEPS, FOLLOWUP_RESULT_LABELS, NO_RESPONSE_REASON, followupSummary,
 } from '../utils/workflow'
 import ConfirmDialog from './ConfirmDialog'
@@ -252,8 +252,10 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             {/* Contact */}
             <div className="op-actions">
               <a className="op-btn op-btn-call" href={`tel:${phoneForDialing(conversation.phone)}`}>📞 Call</a>
-              <a className="op-btn op-btn-wa" href={whatsappLink(conversation.phone)} target="_blank" rel="noreferrer"
-                title="Open in WhatsApp Business">💬 WhatsApp</a>
+              {!(order.flags || []).includes('not_on_whatsapp') && (() => {
+                const wa = followupLink(conversation.phone, order, config)
+                return <a className="op-btn op-btn-wa" href={wa.href} target="_blank" rel="noreferrer" title={wa.title}>💬 {wa.label}</a>
+              })()}
             </div>
 
             {order.archived_at && open && (
