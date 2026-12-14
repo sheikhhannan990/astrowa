@@ -5,7 +5,6 @@ import {
 
 const DAY = 86400000
 const byNewest = (a, b) => Date.parse(b.order_created_at) - Date.parse(a.order_created_at)
-const byOldest = (a, b) => Date.parse(a.order_created_at) - Date.parse(b.order_created_at)
 
 // The handler's boxes, shared by My work and the admin page.
 export function computeBoxes({ orders, openOrders, shifts, now }) {
@@ -41,8 +40,10 @@ export function computeBoxes({ orders, openOrders, shifts, now }) {
   for (const o of b.pending) (isNewOrder(o, since) ? b.pendingNew : b.pendingEarlier).push(o)
   b.followupsDue = b.followups.filter((o) => followupDueToday(o, now))
   b.followupsDoneToday = b.followups.filter((o) => !followupDueToday(o, now))
-  b.ready.sort(byOldest)
-  b.screenshot.sort(byOldest)
+  // Latest first: the order just marked READY / whose screenshot just came in is on top.
+  const latest = (field) => (x, y) => Date.parse(y[field] || y.updated_at || 0) - Date.parse(x[field] || x.updated_at || 0)
+  b.ready.sort(latest('ready_at'))
+  b.screenshot.sort(latest('updated_at'))
   b.archive.sort(byNewest)
   b.toPull.sort((x, y) => Date.parse(y.stage_changed_at || 0) - Date.parse(x.stage_changed_at || 0))
   b.cancelledRecent.sort((x, y) => Date.parse(y.stage_changed_at) - Date.parse(x.stage_changed_at))
