@@ -3,65 +3,62 @@ import { supabase, fetchPaged, signedUrl } from '../utils/supabaseClient'
 import { orderAction, importShopifyOrders, errorText } from '../utils/api'
 import OrderChatPane from '../components/OrderChatPane'
 import ConfirmDialog from '../components/ConfirmDialog'
+import { useBoxes } from '../utils/boxes'
 import {
-  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, workQueue, isOldForWork, ACTIVE_DAYS, followupDueToday, pktDate,
+  PAYMENT_LABELS, formatPkt, formatAge, money, startOfTodayPKT, formatAddressLines, pktDate, isLateStart,
+  formatDuration, pendingType,
 } from '../utils/workflow'
 import './views.css'
 import './work.css'
 import './admin.css'
 
 const DAY = 86400000
+const NOT_PEOPLE = ['Customer', 'Shopify', 'System', 'Import', 'Rescheduled']
 const KIND_LABELS = {
-  call: 'Calls', ready: 'READY', address: 'Addresses', payment: 'Payments', stage: 'Status changes',
-  message: 'Messages', note: 'Notes', followup: 'Reminders', flag: 'Flags', shopify: 'Shopify issues',
+  call: 'Call', ready: 'READY', address: 'Address', payment: 'Bank', stage: 'Status', message: 'Message', note: 'Note',
+  followup: 'Follow-up', flag: 'Flag', shopify: 'Shopify', cleared: 'Cleared', shift: 'Shift', archive: 'Archive',
+  dispatch: 'Dispatch', booked_reply: 'Booked reply',
 }
+const LOG_TABS = [
+  { id: 'feed', label: 'Everything' },
+  { id: 'ready', label: 'READY', kinds: ['ready'] },
+  { id: 'address', label: 'Address updates', kinds: ['address'] },
+  { id: 'call', label: 'Calls', kinds: ['call'] },
+  { id: 'followup', label: 'Follow-ups', match: (r) => r.kind === 'followup' || (r.kind === 'call' && r.meta?.followup_state) || /no response/i.test(r.summary || '') },
+  { id: 'cancel', label: 'Cancellations', match: (r) => (r.kind === 'stage' && /cancel/i.test(r.summary || '')) || r.kind === 'dispatch' },
+  { id: 'bank', label: 'Bank', kinds: ['payment'] },
+  { id: 'booked', label: 'Booked' },
+  { id: 'archive', label: 'Archive', kinds: ['archive', 'booked_reply'] },
+  { id: 'shift', label: 'Shifts', kinds: ['shift'] },
+]
+const dayName = (ms) => new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Karachi' }).format(ms)
+const time = (iso) => (iso ? formatPkt(iso, { noDate: true }) : '—')
 
-// Admin: verify bank payments, see what the handler did, and catch orders
-// that are slipping through.
+// Admin home: is the handler working, what is in each box, and is anything slipping?
 export default function Admin({ data, isMobileView, onChatOpenChange }) {
-  const { openOrders, followupsByOrder, config, now } = data
+  const { orders, openOrders, config, now, shifts } = data
+  const b = useBoxes(data)
   const [selected, setSelected] = useState(null)
-  const [shots, setShots] = useState({}) // order_id -> [screenshot rows]
+  const [shots, setShots] = useState({})
   const [day, setDay] = useState('today')
   const [activity, setActivity] = useState([])
-  const [actor, setActor] = useState('all')
-  const [confirm, setConfirm] = useState(null) // { kind, order }
+  const [person, setPerson] = useState(null)
+  const [logTab, setLogTab] = useState('feed')
+  const [openBox, setOpenBox] = useState(null)
+  const [confirm, setConfirm] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState(null) // { tone, text }
+  const [message, setMessage] = useState(null)
   const [importing, setImporting] = useState(false)
 
   useEffect(() => { onChatOpenChange?.(!!selected) }, [selected, onChatOpenChange])
   useEffect(() => () => onChatOpenChange?.(false), [onChatOpenChange])
 
-  const toVerify = useMemo(() => openOrders
-    .filter((o) => o.payment_method === 'bank' && o.payment_status === 'screenshot_received' && o.stage === 'pending')
-    .sort((a, b) => Date.parse(a.order_created_at) - Date.parse(b.order_created_at)), [openOrders])
-  const bankPending = useMemo(() => openOrders
-    .filter((o) => o.payment_method === 'bank' && ['bank_pending', 'not_received'].includes(o.payment_status) && o.stage === 'pending')
-    .sort((a, b) => Date.parse(b.order_created_at) - Date.parse(a.order_created_at)), [openOrders])
-
-  // Screenshots for the orders waiting to be verified.
-  const verifyIds = toVerify.map((o) => o.id).join(',')
-  useEffect(() => {
-    if (!verifyIds) { setShots({}); return undefined }
-    let cancelled = false
-    supabase.from('payment_screenshots').select('*').in('order_id', verifyIds.split(','))
-      .order('created_at').then(({ data: rows }) => {
-        if (cancelled) return
-        const map = {}
-        for (const r of rows || []) (map[r.order_id] = map[r.order_id] || []).push(r)
-        setShots(map)
-      })
-    return () => { cancelled = true }
-  }, [verifyIds])
-
-  // Activity for the chosen day.
+  const dayStart = startOfTodayPKT(now).getTime() - (day === 'yesterday' ? DAY : 0)
   const loadActivity = useCallback(async () => {
     const start = startOfTodayPKT().getTime() - (day === 'yesterday' ? DAY : 0)
-    const rows = await fetchPaged((a, b) => supabase.from('activity').select('*')
-      .gte('created_at', new Date(start).toISOString())
-      .lt('created_at', new Date(start + DAY).toISOString())
-      .order('created_at', { ascending: false }).range(a, b), 5000)
+    const rows = await fetchPaged((a, z) => supabase.from('activity').select('*')
+      .gte('created_at', new Date(start).toISOString()).lt('created_at', new Date(start + DAY).toISOString())
+      .order('created_at', { ascending: false }).range(a, z), 8000)
     setActivity(rows)
   }, [day])
   useEffect(() => {
@@ -74,54 +71,97 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
     return () => { supabase.removeChannel(channel) }
   }, [day, loadActivity])
 
-  const people = useMemo(() => {
+  // ---------- the handler(s): whoever uses Start shift ----------
+  const handlers = useMemo(() => {
     const map = new Map()
-    for (const r of activity) {
-      const name = r.actor_name || 'System'
-      if (['Customer', 'Shopify', 'System', 'Import'].includes(name)) continue
-      const p = map.get(name) || { name, total: 0, kinds: {}, first: r.created_at, last: r.created_at }
-      p.total += 1
-      p.kinds[r.kind] = (p.kinds[r.kind] || 0) + 1
-      if (r.created_at < p.first) p.first = r.created_at
-      if (r.created_at > p.last) p.last = r.created_at
-      map.set(name, p)
-    }
-    return [...map.values()].sort((a, b) => b.total - a.total)
-  }, [activity])
-  const shownActivity = actor === 'all' ? activity : activity.filter((r) => (r.actor_name || 'System') === actor)
+    for (const s of shifts) if (s.staff_id && !map.has(s.staff_id)) map.set(s.staff_id, s.staff_name)
+    return [...map.entries()].map(([id, name]) => ({ id, name }))
+  }, [shifts])
+  const people = useMemo(() => {
+    const names = new Map(handlers.map((h) => [h.name, h.id]))
+    for (const r of activity) if (r.actor_name && !NOT_PEOPLE.includes(r.actor_name) && !names.has(r.actor_name)) names.set(r.actor_name, r.actor_id)
+    return [...names.keys()]
+  }, [handlers, activity])
+  const who = person || handlers[0]?.name || null
+  const mine = useMemo(() => activity.filter((r) => !who || r.actor_name === who), [activity, who])
 
-  // Orders slipping through.
-  const flags = useMemo(() => {
-    const older = (iso, ms) => iso && now - Date.parse(iso) > ms
-    const groups = {
-      untouched: { label: 'Not contacted for 24h+', hint: 'No call, note or follow-up yet', orders: [] },
-      skipped: { label: 'Follow-ups skipped', hint: 'In follow-up but not called for 2+ days', orders: [] },
-      cancelled: { label: 'Cancellations not checked (24h+)', hint: 'Could be mistakes', orders: [] },
-      notready: { label: 'Confirmed but not READY (24h+)', hint: 'Address not checked', orders: [] },
-      notbooked: { label: 'READY but not booked (24h+)', hint: 'Check Shopify booking', orders: [] },
-      shopify: { label: 'Shopify not updated', hint: 'A READY tag change failed — fix in Shopify', orders: [] },
-      old: { label: `Older open orders (${ACTIVE_DAYS}+ days)`, hint: 'Hidden from My work. Cancel the dead ones, or mark READY if they still need booking', orders: [] },
+  // ---------- today's numbers ----------
+  const inDay = useCallback((iso) => iso && Date.parse(iso) >= dayStart && Date.parse(iso) < dayStart + DAY, [dayStart])
+  const bookedRows = useMemo(() => orders.filter((o) => ['shipped', 'delivered', 'returned'].includes(o.stage) && !o.imported
+    && inDay(o.stage_changed_at)).sort((x, y) => Date.parse(y.stage_changed_at) - Date.parse(x.stage_changed_at)), [orders, inDay])
+  const stats = useMemo(() => {
+    const count = (fn) => mine.filter(fn).length
+    const cleared = mine.filter((r) => r.kind === 'cleared')
+    const to = (box) => cleared.filter((r) => r.meta?.to === box).length
+    return {
+      cleared: cleared.length,
+      clearedSplit: { ready: to('ready'), followups: to('followups'), screenshot: to('screenshot'), cancelled: to('cancelled') },
+      ready: count((r) => r.kind === 'ready' && /^Marked/.test(r.summary || '')),
+      address: count((r) => r.kind === 'address'),
+      calls: count((r) => r.kind === 'call'),
+      cancelled: count((r) => r.kind === 'stage' && /cancel/i.test(r.summary || '')),
+      recovered: orders.filter((o) => o.followup_state === 'confirmed' && inDay(o.followup_closed_at)).length,
+      back: activity.filter((r) => r.kind === 'archive' && /back (from archive|to Pending)/i.test(r.summary || '')).length,
+      booked: bookedRows.length,
     }
-    for (const o of openOrders) {
-      const f = followupsByOrder.get(o.id)
-      const q = workQueue(o, f, now)
-      if (isOldForWork(o, q, now)) { groups.old.orders.push(o); continue }
-      if ((o.flags || []).includes('shopify_sync_failed')) groups.shopify.orders.push(o)
-      if (q === 'followup' && o.followup_last_try_on && o.followup_last_try_on < pktDate(now - DAY)) groups.skipped.orders.push(o)
-      if (q === 'cancelled' && older(o.stage_changed_at || o.order_created_at, DAY)) groups.cancelled.orders.push(o)
-      if (q === 'check' && older(o.stage_changed_at || o.order_created_at, DAY)) groups.notready.orders.push(o)
-      if (q === 'ready' && older(o.ready_at, DAY)) groups.notbooked.orders.push(o)
-      if (['pending', 'notwa', 'bank'].includes(q) && !o.call_attempts && older(o.order_created_at, DAY)) {
-        groups.untouched.orders.push(o)
+  }, [mine, activity, orders, inDay, bookedRows])
+
+  // ---------- attendance ----------
+  const lastActiveBy = useMemo(() => {
+    const map = {}
+    for (const r of activity) if (r.actor_id && (!map[r.actor_id] || r.created_at > map[r.actor_id])) map[r.actor_id] = r.created_at
+    return map
+  }, [activity])
+  const attendance = useMemo(() => {
+    const rows = []
+    for (let i = 0; i < 7; i += 1) {
+      const date = pktDate(now - i * DAY)
+      for (const h of handlers) {
+        const list = shifts.filter((s) => s.staff_id === h.id && !s.note && pktDate(Date.parse(s.started_at)) === date)
+          .sort((x, y) => Date.parse(x.started_at) - Date.parse(y.started_at))
+        if (!list.length) { rows.push({ key: `${date}-${h.id}`, date, name: h.name, missing: true }); continue }
+        const first = list[0]
+        const last = list[list.length - 1]
+        const ms = list.reduce((sum, s) => sum + ((s.ended_at ? Date.parse(s.ended_at) : (date === pktDate(now) ? now : Date.parse(s.started_at))) - Date.parse(s.started_at)), 0)
+        rows.push({ key: `${date}-${h.id}`, date, name: h.name, started: first.started_at, ended: last.ended_at, auto: last.ended_auto,
+          open: !last.ended_at, ms, left: last.summary?.pending })
       }
     }
-    return Object.entries(groups).filter(([, g]) => g.orders.length)
-  }, [openOrders, followupsByOrder, now])
+    return rows
+  }, [shifts, handlers, now])
 
-  const handlerLast = people.find((p) => p.name !== 'System')?.last
-  const readyCount = openOrders.filter((o) => o.ready && o.stage === 'confirmed').length
-  const followupsLeft = openOrders.filter((o) => followupDueToday(o, now)).length
-  const untouchedCount = flags.find(([k]) => k === 'untouched')?.[1].orders.length || 0
+  // ---------- warnings ----------
+  const warnings = useMemo(() => {
+    const older = (iso, ms) => iso && now - Date.parse(iso) > ms
+    const lastEnded = shifts.find((s) => s.ended_at && s.summary)
+    const list = [
+      { id: 'pull', label: 'Cancelled after booking, not pulled', hint: 'Must be 0 before the courier scans', orders: b.toPull, bad: true },
+      { id: 'untouched', label: 'In Pending 24h+ without a call', orders: b.pending.filter((o) => pendingType(o) !== 'confirmed' && pendingType(o) !== 'booked_reply' && !o.call_attempts && older(o.back_from_archive_at || o.order_created_at, DAY)) },
+      { id: 'skipped', label: 'Follow-ups not called for 2+ days', orders: b.followups.filter((o) => o.followup_last_try_on && o.followup_last_try_on < pktDate(now - DAY)) },
+      { id: 'notready', label: 'Confirmed but not READY for 24h+', orders: b.pending.filter((o) => pendingType(o) === 'confirmed' && older(o.stage_changed_at || o.order_created_at, DAY)) },
+      { id: 'notbooked', label: 'READY but not booked for 24h+', orders: b.ready.filter((o) => older(o.ready_at, DAY)) },
+      { id: 'check', label: 'Customer cancellations not checked (24h+)', orders: b.toCheck.filter((o) => older(o.stage_changed_at, DAY)) },
+      { id: 'shopify', label: 'Shopify not updated', hint: 'A READY tag or address change failed', orders: openOrders.filter((o) => (o.flags || []).includes('shopify_sync_failed')) },
+    ]
+    return { list, leftAtEnd: lastEnded ? lastEnded.summary.pending || 0 : null, lastEnded }
+  }, [b, openOrders, shifts, now])
+
+  // ---------- payments ----------
+  const toVerify = b.screenshot
+  const bankPending = useMemo(() => b.pending.filter((o) => pendingType(o) === 'bank'), [b])
+  const verifyIds = toVerify.map((o) => o.id).join(',')
+  useEffect(() => {
+    if (!verifyIds) { setShots({}); return undefined }
+    let cancelled = false
+    supabase.from('payment_screenshots').select('*').in('order_id', verifyIds.split(',')).order('created_at')
+      .then(({ data: rows }) => {
+        if (cancelled) return
+        const map = {}
+        for (const r of rows || []) (map[r.order_id] = map[r.order_id] || []).push(r)
+        setShots(map)
+      })
+    return () => { cancelled = true }
+  }, [verifyIds])
 
   async function runAction(order, action, body, okText) {
     setBusy(true)
@@ -138,7 +178,6 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
       setBusy(false)
     }
   }
-
   async function runImport() {
     setImporting(true)
     setMessage(null)
@@ -154,11 +193,33 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
   }
 
   const open = (o) => setSelected({ conversationId: o.conversation_id || null, orderId: o.id })
-  const pane = selected && (
-    <OrderChatPane selected={selected} data={data} isMobileView={isMobileView} onClose={() => setSelected(null)} />
-  )
+  const pane = selected && <OrderChatPane selected={selected} data={data} isMobileView={isMobileView} onClose={() => setSelected(null)} />
   if (isMobileView && pane) return pane
   const discount = Number(config?.bank_deposit_discount || 0)
+
+  const boxTiles = [
+    { id: 'pending', label: 'Pending', value: b.pending.length, detail: `${b.pendingNew.length} new · ${b.pendingEarlier.length} from earlier`, orders: b.pending, tone: 'main' },
+    { id: 'followups', label: 'Follow-ups', value: b.followups.length, detail: `${b.followupsDue.length} to call today · ${b.followupsDoneToday.length} called`, orders: b.followups, tone: 'warn' },
+    { id: 'ready', label: 'Ready to book', value: b.ready.length, detail: 'Same as Shopify “Ready to book”', orders: b.ready, tone: 'ready' },
+    { id: 'screenshot', label: 'Screenshot received', value: b.screenshot.length, detail: 'Waiting for you', orders: b.screenshot, tone: 'bank' },
+    { id: 'cancelled', label: 'Cancelled', value: b.toPull.length + b.toCheck.length, detail: `${b.toPull.length} to pull · ${b.toCheck.length} to check · ${b.cancelledToday.length} today`, orders: [...b.toPull, ...b.toCheck, ...b.cancelledToday.filter((o) => o.pull_status !== 'to_pull' && !o.cancel_review_needed)], tone: b.toPull.length ? 'bad' : 'quiet' },
+    { id: 'archive', label: 'Archive', value: b.archive.length, detail: 'Returns on customer reply', orders: b.archive, tone: 'quiet' },
+  ]
+  const shownBox = boxTiles.find((t) => t.id === openBox)
+
+  const logRows = (() => {
+    const tab = LOG_TABS.find((t) => t.id === logTab)
+    if (logTab === 'booked') return null
+    const base = person ? activity.filter((r) => r.actor_name === person) : activity
+    if (logTab === 'feed') return base.filter((r) => r.kind !== 'cleared')
+    return base.filter((r) => (tab.kinds ? tab.kinds.includes(r.kind) : tab.match(r)))
+  })()
+  const tabCount = (t) => {
+    if (t.id === 'booked') return bookedRows.length
+    const base = person ? activity.filter((r) => r.actor_name === person) : activity
+    if (t.id === 'feed') return base.filter((r) => r.kind !== 'cleared').length
+    return base.filter((r) => (t.kinds ? t.kinds.includes(r.kind) : t.match(r))).length
+  }
 
   return (
     <div className={`orders-layout ${pane ? 'has-chat' : ''}`}>
@@ -166,23 +227,115 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
         <div className="td-top">
           <div>
             <h1>Admin</h1>
-            <div className="td-sub">Verify payments · check the handler's work · catch stuck orders</div>
+            <div className="td-sub">Is the work getting done · what is in each box · is anything slipping</div>
           </div>
         </div>
 
         {message && <div className={message.tone === 'ok' ? 'td-ok' : 'td-error'}>{message.text}</div>}
         {config && config.shopify_connected === false && (
-          <div className="td-error">Shopify isn't connected yet: add the Shopify app's Client ID and Client secret on the server (see ROLLOUT.md, step 2).</div>
+          <div className="td-error">Shopify isn't connected yet: add the Shopify app's Client ID and Client secret on the server.</div>
         )}
 
-        <div className="td-kpis">
-          <Kpi tone="warn" value={toVerify.length} label="Payments to verify" />
-          <Kpi tone="bank" value={bankPending.length} label="Bank pending" />
-          <Kpi tone="bad" value={followupsLeft} label="Follow-ups left today" />
-          <Kpi tone="bad" value={untouchedCount} label="Not contacted 24h+" />
-          <Kpi tone="good" value={readyCount} label="Ready to book" />
-          <Kpi tone="neutral" value={handlerLast ? `${formatAge(handlerLast, now)} ago` : '—'} label="Last team activity" />
+        {/* ---------- Handler status ---------- */}
+        <div className="ad-status-row">
+          {handlers.length === 0 && <div className="ad-status">No shifts yet. They appear when the handler presses Start shift.</div>}
+          {handlers.map((h) => {
+            const today = shifts.filter((s) => s.staff_id === h.id && !s.note && pktDate(Date.parse(s.started_at)) === pktDate(now))
+              .sort((x, y) => Date.parse(x.started_at) - Date.parse(y.started_at))
+            const first = today[0]
+            const last = today[today.length - 1]
+            const lastActive = lastActiveBy[h.id]
+            return (
+              <div key={h.id} className={`ad-status ${last && !last.ended_at ? 'is-on' : ''}`}>
+                <span className="ad-status-dot" aria-hidden />
+                <div>
+                  <strong>{h.name}</strong>
+                  {!first ? <span className="ad-late">Not started today</span> : (
+                    <span>
+                      Started <b className={isLateStart(first.started_at) ? 'ad-late' : ''}>{time(first.started_at)}</b>
+                      {isLateStart(first.started_at) && <span className="ad-late"> (late)</span>}
+                      {last.ended_at ? <> · ended {time(last.ended_at)}</> : <> · on shift</>}
+                      {lastActive && day === 'today' && <> · last active {formatAge(lastActive, now)} ago</>}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )
+          })}
         </div>
+
+        {/* ---------- Boxes right now ---------- */}
+        <section className="td-card">
+          <header className="td-card-head"><h3>Boxes right now</h3><span className="td-card-spacer" /><span className="td-small">Click a box to see its orders</span></header>
+          <div className="ad-boxes">
+            {boxTiles.map((t) => (
+              <button key={t.id} type="button" className={`ad-box wk-tone-${t.tone} ${openBox === t.id ? 'is-active' : ''}`}
+                onClick={() => setOpenBox(openBox === t.id ? null : t.id)}>
+                <span className="ad-box-label">{t.label}</span>
+                <span className="ad-box-value">{t.value}</span>
+                <span className="ad-box-detail">{t.detail}</span>
+              </button>
+            ))}
+          </div>
+          {shownBox && (
+            <div className="ad-box-orders">
+              {shownBox.orders.length === 0 ? <span className="td-small">Empty.</span> : (
+                <OrderChips orders={shownBox.orders} now={now} onOpen={open} limit={80} />
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* ---------- Today by the handler ---------- */}
+        <section className="td-card">
+          <header className="td-card-head">
+            <h3>{day === 'today' ? 'Today' : 'Yesterday'} by</h3>
+            <div className="ad-people-pills">
+              {people.map((n) => (
+                <button key={n} type="button" className={`td-pill ${who === n ? 'is-active' : ''}`} onClick={() => setPerson(n)}>{n}</button>
+              ))}
+            </div>
+            <span className="td-card-spacer" />
+            {['today', 'yesterday'].map((d) => (
+              <button key={d} type="button" className={`td-pill ${day === d ? 'is-active' : ''}`} onClick={() => setDay(d)}>
+                {d === 'today' ? 'Today' : 'Yesterday'}
+              </button>
+            ))}
+          </header>
+          <div className="ad-stats">
+            <Stat value={stats.cleared} label="Cleared from Pending" detail={`READY ${stats.clearedSplit.ready} · Follow-ups ${stats.clearedSplit.followups} · Screenshot ${stats.clearedSplit.screenshot} · Cancelled ${stats.clearedSplit.cancelled}`} wide />
+            <Stat value={stats.ready} label="Marked READY" onClick={() => setLogTab('ready')} />
+            <Stat value={stats.address} label="Addresses updated" onClick={() => setLogTab('address')} />
+            <Stat value={stats.calls} label="Calls logged" onClick={() => setLogTab('call')} />
+            <Stat value={stats.recovered} label="Recovered from follow-ups" tone="good" onClick={() => setLogTab('followup')} />
+            <Stat value={stats.booked} label="Booked (team)" onClick={() => setLogTab('booked')} />
+            <Stat value={stats.cancelled} label="Cancelled" onClick={() => setLogTab('cancel')} />
+            <Stat value={stats.back} label="Back from archive" onClick={() => setLogTab('archive')} />
+          </div>
+        </section>
+
+        {/* ---------- Warnings ---------- */}
+        <section className="td-card">
+          <header className="td-card-head"><h3>Warnings</h3><span className="td-small">each should be 0</span></header>
+          <div className="ad-warn-list">
+            {warnings.leftAtEnd !== null && (
+              <div className={`ad-warn ${warnings.leftAtEnd ? 'is-on' : ''}`}>
+                <span className="ad-warn-n">{warnings.leftAtEnd}</span>
+                <div><strong>Left in Pending at the last End shift</strong>
+                  <span className="td-small"> · {warnings.lastEnded.staff_name}, {dayName(Date.parse(warnings.lastEnded.ended_at))} {time(warnings.lastEnded.ended_at)}</span></div>
+              </div>
+            )}
+            {warnings.list.map((w) => (
+              <div key={w.id} className={`ad-warn ${w.orders.length ? (w.bad ? 'is-bad' : 'is-on') : ''}`}>
+                <span className="ad-warn-n">{w.orders.length}</span>
+                <div>
+                  <strong>{w.label}</strong>{w.hint && <span className="td-small"> · {w.hint}</span>}
+                  {w.orders.length > 0 && <OrderChips orders={w.orders} now={now} onOpen={open} limit={30} />}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
 
         {/* ---------- Verify payments ---------- */}
         <section className="td-card">
@@ -191,90 +344,93 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
             <div className="ol-rows">
               {toVerify.map((o) => (
                 <PaymentRow key={o.id} order={o} shots={shots[o.id] || []} discount={discount} busy={busy} now={now}
-                  onOpen={() => open(o)}
-                  onPaid={() => setConfirm({ kind: 'paid', order: o })}
+                  onOpen={() => open(o)} onPaid={() => setConfirm({ kind: 'paid', order: o })}
                   onNotReceived={() => setConfirm({ kind: 'not_received', order: o })} />
               ))}
             </div>
           )}
-        </section>
-
-        <section className="td-card">
-          <header className="td-card-head">
-            <h3>Bank pending</h3><span className="td-count">{bankPending.length}</span>
-            <span className="td-card-spacer" />
-            <span className="td-small">Saw their payment in the chat? Mark it paid here. Leave the rest for the handler.</span>
-          </header>
-          {bankPending.length === 0 ? <div className="td-empty">None.</div> : (
-            <div className="ol-rows">
-              {bankPending.map((o) => (
-                <PaymentRow key={o.id} order={o} shots={[]} discount={discount} busy={busy} now={now}
-                  onOpen={() => open(o)} onPaid={() => setConfirm({ kind: 'paid', order: o })} />
-              ))}
-            </div>
+          {bankPending.length > 0 && (
+            <details className="ad-details">
+              <summary>Bank orders still in Pending ({bankPending.length}) · saw a payment in the chat? Mark it paid here</summary>
+              <div className="ol-rows">
+                {bankPending.map((o) => (
+                  <PaymentRow key={o.id} order={o} shots={[]} discount={discount} busy={busy} now={now}
+                    onOpen={() => open(o)} onPaid={() => setConfirm({ kind: 'paid', order: o })} />
+                ))}
+              </div>
+            </details>
           )}
         </section>
 
-        {/* ---------- Stuck orders ---------- */}
+        {/* ---------- Attendance ---------- */}
         <section className="td-card">
-          <header className="td-card-head"><h3>Needs attention</h3>
-            <span className="td-count">{flags.reduce((n, [, g]) => n + g.orders.length, 0)}</span></header>
-          {flags.length === 0 ? <div className="td-empty">Nothing stuck. ✓</div> : flags.map(([key, g]) => (
-            <div key={key} className="ad-flag-group">
-              <div className="ad-flag-title"><strong>{g.label}</strong> <span className="td-small">· {g.hint}</span>
-                <span className="td-count">{g.orders.length}</span></div>
-              <div className="ad-chips">
-                {g.orders.slice(0, 40).map((o) => (
-                  <button key={o.id} type="button" className="ad-chip" onClick={() => open(o)}
-                    title={`${o.customer_name || ''} · ${formatPkt(o.order_created_at)}`}>
-                    {o.order_number} <span className="td-small">{formatAge(o.order_created_at, now)}</span>
-                  </button>
+          <header className="td-card-head"><h3>Attendance</h3><span className="td-small">shift 11:00 am – 7:00 pm · a start after 11:15 is late</span></header>
+          <div className="ad-table-wrap">
+            <table className="ad-table">
+              <thead><tr><th>Day</th><th>Who</th><th>Started</th><th>Ended</th><th>Hours</th><th>Left in Pending</th></tr></thead>
+              <tbody>
+                {attendance.map((r) => (
+                  <tr key={r.key} className={r.missing ? 'is-missing' : ''}>
+                    <td>{dayName(Date.parse(`${r.date}T12:00:00+05:00`))}</td>
+                    <td>{r.name}</td>
+                    {r.missing ? <td colSpan={4} className="td-small">No shift</td> : (
+                      <>
+                        <td className={isLateStart(r.started) ? 'ad-late' : ''}>{time(r.started)}</td>
+                        <td>{r.open ? <span className="ad-on">on shift</span> : <>{time(r.ended)}{r.auto && <span className="td-small"> (auto)</span>}</>}</td>
+                        <td>{formatDuration(r.ms)}</td>
+                        <td>{r.left ?? '—'}</td>
+                      </>
+                    )}
+                  </tr>
                 ))}
-                {g.orders.length > 40 && <span className="td-small">+{g.orders.length - 40} more</span>}
-              </div>
-            </div>
-          ))}
+              </tbody>
+            </table>
+          </div>
         </section>
 
-        {/* ---------- What the team did ---------- */}
+        {/* ---------- Activity logs ---------- */}
         <section className="td-card">
           <header className="td-card-head">
-            <h3>Team activity</h3>
+            <h3>Activity log · {day === 'today' ? 'today' : 'yesterday'}</h3>
             <span className="td-card-spacer" />
-            {['today', 'yesterday'].map((d) => (
-              <button key={d} type="button" className={`td-pill ${day === d ? 'is-active' : ''}`} onClick={() => setDay(d)}>
-                {d === 'today' ? 'Today' : 'Yesterday'}
+            {person && <button type="button" className="td-pill is-active" onClick={() => setPerson(null)}>{person} ✕</button>}
+          </header>
+          <div className="ad-log-tabs">
+            {LOG_TABS.map((t) => (
+              <button key={t.id} type="button" className={`wk-chip ${logTab === t.id ? 'is-active' : ''}`} onClick={() => setLogTab(t.id)}>
+                {t.label} <b>{tabCount(t)}</b>
               </button>
             ))}
-          </header>
-          {people.length > 0 && (
-            <div className="ad-people">
-              {people.map((p) => (
-                <button key={p.name} type="button" className={`ad-person ${actor === p.name ? 'is-active' : ''}`}
-                  onClick={() => setActor(actor === p.name ? 'all' : p.name)}>
-                  <div className="ad-person-top"><strong>{p.name}</strong>
-                    <span className="td-small">{formatPkt(p.first, { noDate: true })} – {formatPkt(p.last, { noDate: true })}</span></div>
-                  <div className="ad-person-kinds">
-                    {Object.entries(p.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => (
-                      <span key={k} className="ad-kind">{KIND_LABELS[k] || k}: <strong>{n}</strong></span>
-                    ))}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-          {shownActivity.length === 0 ? <div className="td-empty">No activity.</div> : (
+          </div>
+          {logTab === 'booked' ? (
+            bookedRows.length === 0 ? <div className="td-empty">Nothing booked.</div> : (
+              <div className="ac-log">
+                {bookedRows.map((o) => (
+                  <button key={o.id} type="button" className="ac-entry" onClick={() => open(o)}>
+                    <span className="ac-time">{time(o.stage_changed_at)}</span>
+                    <span className="ac-actor">{o.order_number}</span>
+                    <span className="ac-kind">Booked</span>
+                    <span className="ac-summary">{o.customer_name} · {o.city || ''} · {o.tracking_number || 'no tracking yet'}</span>
+                  </button>
+                ))}
+              </div>
+            )
+          ) : logRows.length === 0 ? <div className="td-empty">Nothing here.</div> : (
             <div className="ac-log">
-              {shownActivity.slice(0, 400).map((r) => {
-                const order = r.order_id ? data.orders.find((o) => o.id === r.order_id) : null
+              {logRows.slice(0, 500).map((r) => {
+                const order = r.order_id ? orders.find((o) => o.id === r.order_id) : null
                 const target = order ? () => open(order)
                   : r.conversation_id ? () => setSelected({ conversationId: r.conversation_id, orderId: null }) : null
                 return (
                   <button key={r.id} type="button" className="ac-entry" disabled={!target} onClick={target || undefined}>
-                    <span className="ac-time">{formatPkt(r.created_at, { noDate: true })}</span>
+                    <span className="ac-time">{time(r.created_at)}</span>
                     <span className="ac-actor">{r.actor_name || 'System'}</span>
                     <span className={`ac-kind ac-kind-${r.kind}`}>{KIND_LABELS[r.kind] || r.kind}</span>
-                    <span className="ac-summary">{r.summary}</span>
+                    <span className="ac-summary">
+                      {r.kind === 'address' && r.meta?.new
+                        ? <>{(r.summary || '').replace(/^Updated address for /, '')}: <s>{r.meta.old || '—'}</s> → <b>{r.meta.new}</b></>
+                        : r.summary}
+                    </span>
                   </button>
                 )
               })}
@@ -315,20 +471,35 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
         <ConfirmDialog title="Payment not received?" confirmLabel="Not received" danger busy={busy}
           onCancel={() => setConfirm(null)}
           onConfirm={async () => {
-            if (await runAction(confirm.order, 'payment_not_received', {}, `${confirm.order.order_number} sent back to the handler.`)) setConfirm(null)
+            if (await runAction(confirm.order, 'payment_not_received', {}, `${confirm.order.order_number} sent back to Pending.`)) setConfirm(null)
           }}>
-          <p>{confirm.order.order_number} goes back to the handler to tell the customer and offer COD.</p>
+          <p>{confirm.order.order_number} goes back to Pending so the handler tells the customer and offers COD.</p>
         </ConfirmDialog>
       )}
     </div>
   )
 }
 
-function Kpi({ tone, value, label }) {
+function Stat({ value, label, detail, tone, wide, onClick }) {
   return (
-    <div className={`td-kpi td-tone-${tone} ad-kpi`}>
-      <span className="td-kpi-value">{value}</span>
-      <span className="td-kpi-label">{label}</span>
+    <button type="button" className={`ad-stat ${wide ? 'is-wide' : ''} ${tone ? `is-${tone}` : ''}`} onClick={onClick} disabled={!onClick}>
+      <span className="ad-stat-value">{value}</span>
+      <span className="ad-stat-label">{label}</span>
+      {detail && <span className="ad-stat-detail">{detail}</span>}
+    </button>
+  )
+}
+
+function OrderChips({ orders, now, onOpen, limit = 40 }) {
+  return (
+    <div className="ad-chips">
+      {orders.slice(0, limit).map((o) => (
+        <button key={o.id} type="button" className="ad-chip" onClick={() => onOpen(o)}
+          title={`${o.customer_name || ''} · ${formatPkt(o.order_created_at)}`}>
+          {o.order_number} <span className="td-small">{formatAge(o.order_created_at, now)}</span>
+        </button>
+      ))}
+      {orders.length > limit && <span className="td-small">+{orders.length - limit} more</span>}
     </div>
   )
 }

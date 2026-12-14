@@ -20,7 +20,15 @@ const NOTE_PRESETS = ['Will send payment', 'Asked for complete address', 'Call b
 function nextStep(order, followup, isAdmin) {
   if (!order) return null
   const bankUnpaid = order.payment_method === 'bank' && order.payment_status !== 'paid'
-  if (order.stage === 'shipped') return 'Booked and shipped.'
+  if (order.stage === 'shipped') {
+    return order.booked_reply_at
+      ? 'Booked, and the customer wrote since. Read the chat: if they want to cancel, press Customer cancelled (the parcel must be pulled before dispatch).'
+      : 'Booked and shipped.'
+  }
+  if (order.pull_status === 'to_pull') return 'Cancelled after booking. Take the parcel out before the courier scans, cancel the booking in PostEx, then press Pulled.'
+  if (order.archived_at && ['pending', 'confirmed'].includes(order.stage)) {
+    return 'In the archive (old order). Customer still wants it? Move it back to Pending.'
+  }
   if (order.stage === 'cancelled') {
     return order.cancel_review_needed
       ? 'Customer cancelled. Check it wasn\'t by mistake, ask the reason, then mark it checked.'
@@ -248,6 +256,38 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
                 title="Open in WhatsApp Business">💬 WhatsApp</a>
             </div>
 
+            {order.archived_at && open && (
+              <section className="op-section op-box-note">
+                <div><strong>In the archive</strong>
+                  <span className="op-muted">{[order.archived_by, formatPkt(order.archived_at)].filter(Boolean).join(' · ')}</span></div>
+                <button type="button" className="op-btn op-btn-primary" disabled={busy}
+                  onClick={() => run('unarchive', {}, { success: 'Moved back to Pending.' })}>↩ Move back to Pending</button>
+              </section>
+            )}
+            {order.stage === 'shipped' && order.booked_reply_at && (
+              <section className="op-section op-box-note is-alert">
+                <div><strong>Customer wrote after booking</strong>
+                  <span className="op-muted">{formatPkt(order.booked_reply_at)}{order.tracking_number ? ` · ${order.tracking_number}` : ''}</span></div>
+                <div className="op-outcomes">
+                  <button type="button" className="op-outcome op-tone-good" disabled={busy}
+                    onClick={() => run('booked_reply_done', {}, { success: 'Noted: not a cancellation. It stays booked.' })}>✓ Not a cancellation</button>
+                  <button type="button" className="op-outcome op-tone-bad" disabled={busy}
+                    onClick={() => setPanel('cancel')}>Customer cancelled…</button>
+                </div>
+              </section>
+            )}
+            {order.pull_status && (
+              <section className={`op-section op-box-note ${order.pull_status === 'to_pull' ? 'is-alert' : ''}`}>
+                <div><strong>{order.pull_status === 'to_pull' ? 'Pull before dispatch' : 'Parcel pulled'}</strong>
+                  <span className="op-muted">{order.tracking_number ? `Tracking ${order.tracking_number}` : 'No tracking number'}
+                    {order.pulled_by ? ` · pulled by ${order.pulled_by} · ${formatPkt(order.pulled_at)}` : ''}</span></div>
+                {order.pull_status === 'to_pull' && (
+                  <button type="button" className="op-btn op-btn-primary" disabled={busy}
+                    onClick={() => run('pulled', {}, { success: 'Marked pulled from dispatch.' })}>✓ Pulled</button>
+                )}
+              </section>
+            )}
+
             {/* Main actions for the order's state */}
             {open && !bankUnpaid && !order.ready && (
               <section className="op-section">
@@ -329,9 +369,14 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
             )}
 
             {/* Cancel / reopen / returned */}
-            {open && (
+            {(open || order.stage === 'shipped') && (
               <div className="op-actions op-actions-quiet">
-                <button type="button" className="op-link op-link-danger" disabled={busy} onClick={() => setPanel(panel === 'cancel' ? null : 'cancel')}>Customer cancelled…</button>
+                <button type="button" className="op-link op-link-danger" disabled={busy} onClick={() => setPanel(panel === 'cancel' ? null : 'cancel')}>
+                  {order.stage === 'shipped' ? 'Customer cancelled after booking…' : 'Customer cancelled…'}</button>
+                {open && !order.archived_at && !order.ready && (
+                  <button type="button" className="op-link" disabled={busy}
+                    onClick={() => run('archive', {}, { success: 'Moved to the archive. It comes back if the customer replies.' })}>Move to archive</button>
+                )}
               </div>
             )}
             {order.stage === 'cancelled' && (
@@ -356,7 +401,7 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
 
             {panel === 'cancel' && (
               <div className="op-cancel">
-                <span className="op-muted">Why did the customer cancel?</span>
+                <span className="op-muted">{order.stage === 'shipped' ? 'Already booked: the parcel goes to “Pull before dispatch”. Why did the customer cancel?' : 'Why did the customer cancel?'}</span>
                 <div className="op-chips">
                   {reasons.map((r) => (
                     <button key={r} type="button" className="op-chip-btn" disabled={busy}

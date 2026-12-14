@@ -328,3 +328,74 @@ export function followupSummary(order) {
     .map((d) => `Day ${d.day}: ${[d.calls && `${d.calls} call${d.calls === 1 ? '' : 's'}`, d.messages && 'message'].filter(Boolean).join(' + ')}`)
     .join(' · ') || 'No attempts recorded'
 }
+
+// ---------- Boxes (mirrors order_box() in app.py) ----------
+// Every order sits in exactly one box. The handler empties Pending; each
+// action moves an order to another box.
+export const BOX_LABELS = {
+  pending: 'Pending', followups: 'Follow-ups', ready: 'Ready to book',
+  screenshot: 'Screenshot received', cancelled: 'Cancelled', archive: 'Archive',
+}
+
+export function orderBox(o) {
+  if (!o) return null
+  if (o.stage === 'cancelled') return 'cancelled'
+  if (o.stage === 'shipped') return o.booked_reply_at ? 'pending' : null
+  if (!['pending', 'confirmed'].includes(o.stage)) return null
+  if (o.archived_at) return 'archive'
+  if (o.stage === 'confirmed' && o.ready) return 'ready'
+  if (o.payment_method === 'bank' && o.payment_status === 'screenshot_received' && o.stage === 'pending') return 'screenshot'
+  if (o.followup_state === 'open') return 'followups'
+  return 'pending'
+}
+
+// What kind of order a Pending row is (its coloured tag and its buttons).
+export const PENDING_TYPES = [
+  { id: 'booked_reply', label: 'Booked · replied', hint: 'Customer wrote after booking. Read it: it may be a late cancellation.', tone: 'red' },
+  { id: 'confirmed', label: 'Confirmed by customer', short: 'Confirmed', hint: 'Check the address → Mark READY.', tone: 'green' },
+  { id: 'bank', label: 'Bank deposit', short: 'Bank', hint: 'Get the payment screenshot, or switch to COD.', tone: 'purple' },
+  { id: 'not_confirmed', label: 'Not confirmed', hint: 'Call to confirm the order and address.', tone: 'amber' },
+  { id: 'notwa', label: 'Not on WhatsApp', hint: 'Only a phone call works.', tone: 'grey' },
+]
+
+export function pendingType(o) {
+  if (o.stage === 'shipped') return 'booked_reply'
+  if (o.stage === 'confirmed') return 'confirmed'
+  if (o.payment_method === 'bank' && o.payment_status !== 'paid') return 'bank'
+  if ((o.flags || []).includes('not_on_whatsapp')) return 'notwa'
+  return 'not_confirmed'
+}
+
+// The end of the last shift: orders after it are "New".
+export function lastShiftEnd(shifts, now = Date.now()) {
+  const today = pktDate(now)
+  let best = 0
+  for (const s of shifts || []) {
+    let t = 0
+    if (s.ended_at) t = Date.parse(s.ended_at)
+    else if (pktDate(Date.parse(s.started_at)) !== today) t = Date.parse(s.started_at) // forgot End shift
+    if (t > best) best = t
+  }
+  return best || null
+}
+
+export function isNewOrder(o, since) {
+  if (!since) return true
+  const t = Math.max(Date.parse(o.order_created_at) || 0, o.back_from_archive_at ? Date.parse(o.back_from_archive_at) : 0,
+    o.booked_reply_at ? Date.parse(o.booked_reply_at) : 0)
+  return t > since
+}
+
+// Shift starts after 11:15 am PKT are late.
+export const SHIFT_START = { hour: 11, minute: 0, lateAfterMinute: 15 }
+export function isLateStart(iso) {
+  if (!iso) return false
+  const d = new Date(Date.parse(iso) + PKT_OFFSET_MS)
+  return d.getUTCHours() * 60 + d.getUTCMinutes() > SHIFT_START.hour * 60 + SHIFT_START.lateAfterMinute
+}
+
+export function formatDuration(ms) {
+  if (!ms || ms < 0) return '—'
+  const m = Math.round(ms / 60000)
+  return `${Math.floor(m / 60)} h ${m % 60} m`
+}

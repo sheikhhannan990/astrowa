@@ -3,6 +3,7 @@ import { supabase } from './utils/supabaseClient'
 import { getMe, errorText } from './utils/api'
 import { StaffContext } from './utils/staffContext'
 import useWorkspaceData from './utils/useWorkspaceData'
+import { orderBox } from './utils/workflow'
 import Inbox from './views/Inbox'
 import Today from './views/Today'
 import Work from './views/Work'
@@ -151,7 +152,7 @@ function Workspace({ staff, onSignOut }) {
 
   const badges = {
     inbox: data.conversations.filter((c) => (c.unread_count || 0) > 0).length,
-    work: data.dueCount,
+    work: data.openOrders.filter((o) => orderBox(o) === 'pending').length,
     followups: data.dueCount,
     admin: data.openOrders.filter((o) => o.payment_status === 'screenshot_received').length,
   }

@@ -172,3 +172,7 @@ export function errorText(err, fallback = 'Something went wrong') {
 }
 
 export default apiClient
+
+// ---------- Shifts ----------
+export const startShift = () => post('/shifts/start')
+export const endShift = (summary) => post('/shifts/end', { summary })
