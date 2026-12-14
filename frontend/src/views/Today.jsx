@@ -4,7 +4,7 @@ import { orderAction, errorText } from '../utils/api'
 import ChatWindow from '../components/ChatWindow'
 import {
   FLAG_LABELS, STAGE_LABELS, formatPkt, rangeFor, pktDateInput, startOfTodayPKT,
-  followupLink, phoneForDialing,
+  whatsappLink, WHATSAPP_TAB, phoneForDialing,
 } from '../utils/workflow'
 import './views.css'
 
@@ -261,7 +261,7 @@ export default function Today({ data, onOrderUpdated, isMobileView, onChatOpenCh
             </header>
             <div className="ol-rows">
               {g.orders.map((o) => (
-                <OrderRow config={config} key={o.id} order={o} conv={convById.get(o.conversation_id)} notes={notesByOrder(o)}
+                <OrderRow key={o.id} order={o} conv={convById.get(o.conversation_id)} notes={notesByOrder(o)}
                   onOpen={onOpen} onStar={toggleImportant} isOpen={selected?.orderId === o.id} />
               ))}
             </div>
@@ -274,8 +274,7 @@ export default function Today({ data, onOrderUpdated, isMobileView, onChatOpenCh
   )
 }
 
-function OrderRow({ order, conv, notes, onOpen, onStar, isOpen, config }) {
-  const wa = followupLink(order.phone, order, config)
+function OrderRow({ order, conv, notes, onOpen, onStar, isOpen }) {
   const flags = order.flags || []
   const important = flags.includes('important')
   const warnings = flags.filter((f) => WARNINGS.includes(f))
@@ -317,7 +316,7 @@ function OrderRow({ order, conv, notes, onOpen, onStar, isOpen, config }) {
       </div>
       <div className="ol-actions">
         <button type="button" className="td-btn" onClick={open} disabled={!order.conversation_id}>Open chat</button>
-        <a className="td-btn ol-wa" href={wa.href} target="_blank" rel="noreferrer" title={wa.title}>💬 WhatsApp</a>
+        <a className="td-btn ol-wa" href={whatsappLink(order.phone)} target={WHATSAPP_TAB} rel="noreferrer" title="Open in WhatsApp Business">💬 WhatsApp</a>
         <a className="td-btn" href={`tel:${phoneForDialing(order.phone)}`}>📞</a>
       </div>
     </div>

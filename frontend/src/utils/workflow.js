@@ -115,10 +115,18 @@ export function phoneForDialing(phone) {
 
 // Opens the customer in whichever WhatsApp is on this phone/computer (e.g.
 // the team's other account) — free follow-ups outside this inbox.
+// On a computer, go straight to WhatsApp Web: the wa.me / api.whatsapp.com
+// landing page turns emojis in a typed message into "�". Phones open the app.
+const IS_PHONE = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
 export function whatsappLink(phone, text) {
   if (!phone) return ''
-  return `https://wa.me/${phone}${text ? `?text=${encodeURIComponent(text)}` : ''}`
+  const digits = String(phone).replace(/\D/g, '')
+  const t = text ? `&text=${encodeURIComponent(text)}` : ''
+  return IS_PHONE ? `https://api.whatsapp.com/send?phone=${digits}${t}` : `https://web.whatsapp.com/send?phone=${digits}${t}`
 }
+
+// Same tab every time, so WhatsApp Web isn't opened again and again.
+export const WHATSAPP_TAB = 'astrolamps-whatsapp'
 
 // Date ranges for the orders page, as [startMs, endMs) in Pakistan time.
 export function rangeFor(id, custom = {}) {
@@ -466,6 +474,7 @@ export function followupLink(phone, order, config) {
   const msg = followupMessage(order, config)
   const button = { address: 'WhatsApp: ask for full address', confirm: 'WhatsApp: ask to confirm', bank: 'WhatsApp: bank details' }
   return {
+    text: msg?.text || null,
     href: whatsappLink(phone, msg?.text),
     title: msg ? `Opens WhatsApp Business with the ${msg.label} message ready to send` : 'Open in WhatsApp Business',
     label: msg ? button[msg.kind] : 'WhatsApp',
