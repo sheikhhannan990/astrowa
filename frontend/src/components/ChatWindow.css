@@ -535,3 +535,30 @@
   font-size: 11.5px;
   color: #8a6100;
 }
+
+/* Order whose number isn't on WhatsApp: nothing was sent, so explain instead of a blank chat */
+.cw-nowa {
+  margin: 40px auto;
+  max-width: 380px;
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  text-align: center;
+  padding: 20px 22px;
+  border-radius: 12px;
+  background: #fff8e6;
+  border: 1px solid #f3dca6;
+  color: #5d4300;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.cw-nowa strong { font-size: 15px; color: #8a5300; }
+.cw-nowa-call {
+  margin-top: 4px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: #00a884;
+  color: #fff;
+  font-weight: 600;
+  text-decoration: none;
+}

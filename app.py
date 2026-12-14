@@ -2956,6 +2956,18 @@ def log_unsendable_order(extracted, phone):
         if extracted.get("shipping_address"):
             conv_update["shipping_address"] = extracted["shipping_address"]
         supabase.table("conversations").update(conv_update).eq("id", conversation["id"]).execute()
+        try:
+            # Leave a line in the chat so it isn't blank: the handler sees why and calls.
+            supabase.table("messages").insert({
+                "conversation_id": conversation["id"],
+                "direction": "outgoing",
+                "type": "text",
+                "body": f"⚠️ Order confirmation for {extracted['order_number']} could not be sent: this number is not on WhatsApp. Call the customer.",
+                "status": "failed",
+                "raw_payload": {"order_number": extracted["order_number"], "unsendable": True},
+            }).execute()
+        except Exception as e:
+            log.warning(f"unsendable order note in chat failed: {e}")
         return conversation["id"]
     except Exception as e:
         log.warning(f"log_unsendable_order failed: {e}")

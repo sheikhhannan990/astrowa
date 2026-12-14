@@ -174,6 +174,7 @@ export default function ChatWindow({
   }, [focusOrderId, conversation.id])
 
   const currentOrder = orders.find((o) => o.id === focusOrderId) || orders[0] || null
+  const notOnWhatsapp = !!conversation.is_not_on_whatsapp || (currentOrder?.flags || []).includes('not_on_whatsapp')
   const lastIncoming = [...messages].reverse().find((m) => m.direction === 'incoming') || null
 
   async function runOrderAction(action) {
@@ -379,9 +380,17 @@ export default function ChatWindow({
         ) : error ? (
           <div className="cw-status cw-status-error">Error: {error}</div>
         ) : messages.length === 0 ? (
-          <div className="cw-status">
-            No messages yet. Send a message to start the conversation.
-          </div>
+          notOnWhatsapp ? (
+            <div className="cw-nowa">
+              <strong>This number is not on WhatsApp</strong>
+              <span>Our order confirmation{currentOrder ? ` for ${currentOrder.order_number}` : ''} couldn't be sent, so there are no messages here. Call the customer to confirm the order and the address.</span>
+              <a className="cw-nowa-call" href={`tel:+${conversation.phone}`}>📞 Call +{conversation.phone}</a>
+            </div>
+          ) : (
+            <div className="cw-status">
+              No messages yet. Send a message to start the conversation.
+            </div>
+          )
         ) : (
           <>
             <MessageBubbles messages={messages} />
