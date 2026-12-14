@@ -4,7 +4,7 @@ import { supabase, signedUrl } from '../utils/supabaseClient'
 import { useIsAdmin } from '../utils/staffContext'
 import {
   STAGE_LABELS, FLAG_LABELS, PAYMENT_LABELS, DEFAULT_CANCEL_REASONS,
-  formatPkt, phoneForDialing, deliveryDays, followupLink, formatAddressLines, money,
+  formatPkt, phoneForDialing, deliveryDays, followupLink, WHATSAPP_TAB, formatAddressLines, money,
   FOLLOWUP_STEPS, FOLLOWUP_RESULT_LABELS, NO_RESPONSE_REASON, followupSummary,
 } from '../utils/workflow'
 import ConfirmDialog from './ConfirmDialog'
@@ -254,7 +254,16 @@ export default function OrderPanel({ conversation, orders, notes, config, focusO
               <a className="op-btn op-btn-call" href={`tel:${phoneForDialing(conversation.phone)}`}>📞 Call</a>
               {!(order.flags || []).includes('not_on_whatsapp') && (() => {
                 const wa = followupLink(conversation.phone, order, config)
-                return <a className="op-btn op-btn-wa" href={wa.href} target="_blank" rel="noreferrer" title={wa.title}>💬 {wa.label}</a>
+                return (
+                  <a className="op-btn op-btn-wa" href={wa.href} target={WHATSAPP_TAB} rel="noreferrer" title={wa.title}
+                    onClick={() => {
+                      if (!wa.text) return
+                      navigator.clipboard?.writeText(wa.text).then(
+                        () => setNotice('Message is typed in WhatsApp, and copied too: if anything looks wrong there, press Ctrl+A then Ctrl+V.'),
+                        () => {},
+                      )
+                    }}>💬 {wa.label}</a>
+                )
               })()}
             </div>
 
