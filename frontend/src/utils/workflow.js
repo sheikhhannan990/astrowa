@@ -399,3 +399,70 @@ export function formatDuration(ms) {
   const m = Math.round(ms / 60000)
   return `${Math.floor(m / 60)} h ${m % 60} m`
 }
+
+// ---------- WhatsApp Business follow-up messages ----------
+// The WhatsApp button opens WhatsApp Business with the right message already
+// typed, picked by the order's situation. The handler only presses Send.
+const BANK_ACCOUNT_FALLBACK = 'Account Title: SHEIKH ARHAM SHAHZAD\nBank: Bank AL Habib\nAccount Number: 00070095063871013\nIBAN: PK57BAHL0007009506387101'
+
+const rs = (n) => `Rs. ${(Number(n) || 0).toFixed(2)}`
+
+export function followupMessage(order, config) {
+  if (!order) return null
+  const name = (order.customer_name || '').trim() || 'there'
+  const num = order.order_number || ''
+  const items = order.items_text || ''
+  const address = formatAddressLines(order.shipping_address).join(', ')
+  const bankUnpaid = order.payment_method === 'bank' && order.payment_status !== 'paid'
+  if (!['pending', 'confirmed'].includes(order.stage) || order.ready) return null
+
+  if (bankUnpaid) {
+    const discount = Number(config?.bank_deposit_discount || 0)
+    const total = Number(order.total) || 0
+    const amount = discount > 0
+      ? `Order Subtotal: ${rs(total)}\nUpdated Amount After Discount (Rs${discount.toFixed(0)} off): ${rs(Math.max(0, total - discount))}`
+      : `Amount to transfer: ${rs(total)}`
+    return {
+      kind: 'bank',
+      label: 'bank details + ask for the payment screenshot',
+      text: `Hi ${name}, 👋\n\n`
+        + `We've received your order ${num} successfully.\n\n`
+        + `Items in your order: ${items}\n\n`
+        + `💳 Payment Details\n${amount}\n\n`
+        + `🏦 ${config?.bank_account_text || BANK_ACCOUNT_FALLBACK}\n\n`
+        + `⏳ Your order is still pending. Kindly transfer the amount and share the payment screenshot here to complete your order.\n\n`
+        + 'Thank you for choosing AstroLamps. ✨',
+    }
+  }
+  if (order.stage === 'confirmed') {
+    return {
+      kind: 'address',
+      label: 'order details + ask for the complete address',
+      text: `Hi ${name}, 👋\n\n`
+        + `Thank you for confirming your order ${num} with AstroLamps.\n\n`
+        + `Items in your order: ${items}\n\n`
+        + `Order Total: ${rs(order.total)}\n\n`
+        + `📍 Delivery address we have:\n${address || '—'}\n\n`
+        + 'The address you provided seems to be incomplete. Kindly share your complete address with house number, street number, or a nearby famous place so we can dispatch your order.\n\n'
+        + 'Thank you for choosing AstroLamps. We truly appreciate your trust! ✨',
+    }
+  }
+  return {
+    kind: 'confirm',
+    label: 'order details + ask them to confirm',
+    text: `Hi ${name}, 👋\n\n`
+      + `We've received your order ${num} at AstroLamps.\n\n`
+      + `Items in your order: ${items}\n\n`
+      + `Order Total: ${rs(order.total)}\n\n`
+      + `📍 Delivery address: ${address || '—'}\n\n`
+      + 'Estimated Delivery: 2–4 Working Days\n\n'
+      + '⏳ Your order is still pending. Kindly confirm your order by replying here so we can dispatch it today.\n\n'
+      + 'Thank you for choosing AstroLamps. We truly appreciate your trust! ✨',
+  }
+}
+
+// wa.me link with the follow-up message for this order (plain chat if none fits).
+export function followupLink(phone, order, config) {
+  const msg = followupMessage(order, config)
+  return { href: whatsappLink(phone, msg?.text), title: msg ? `Opens WhatsApp Business with the ${msg.label} message` : 'Open in WhatsApp Business' }
+}
