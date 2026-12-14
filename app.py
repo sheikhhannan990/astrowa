@@ -1967,11 +1967,11 @@ _DEFAULT_QUICK_REPLIES = [
     },
     {
         "title": "Advance payment (refused order)",
-        "body": "We noticed that your previous order was not received at the time of delivery. To process this new order, we kindly require an advance payment of PKR 200.\n\nBank details:\nAccount Title: ABDUL HANNAN\nBank: Askari Bank Limited, Lahore\nAccount Number: 01410320215569\nIBAN: PK75ASCM0001410320215569\n\nKindly share the transaction screenshot here once the payment is done. Thank you for your understanding.",
+        "body": "We noticed that your previous order was not received at the time of delivery. To process this new order, we kindly require an advance payment of PKR 200.\n\nBank details:\nAccount Title: SHEIKH ARHAM SHAHZAD\nBank: Bank AL Habib\nAccount Number: 00070095063871013\nIBAN: PK57BAHL0007009506387101\n\nKindly share the transaction screenshot here once the payment is done. Thank you for your understanding.",
     },
     {
         "title": "Bank details",
-        "body": "Please find our bank details below:\n\nAccount Title: ABDUL HANNAN\nBank: Askari Bank Limited, Lahore\nAccount Number: 01410320215569\nIBAN: PK75ASCM0001410320215569\n\nKindly share a screenshot here once the payment has been made.",
+        "body": "Please find our bank details below:\n\nAccount Title: SHEIKH ARHAM SHAHZAD\nBank: Bank AL Habib\nAccount Number: 00070095063871013\nIBAN: PK57BAHL0007009506387101\n\nKindly share a screenshot here once the payment has been made.",
     },
     {
         "title": "Refund & warranty policy",
