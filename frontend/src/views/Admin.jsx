@@ -89,22 +89,33 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
   const inDay = useCallback((iso) => iso && Date.parse(iso) >= dayStart && Date.parse(iso) < dayStart + DAY, [dayStart])
   const bookedRows = useMemo(() => orders.filter((o) => ['shipped', 'delivered', 'returned'].includes(o.stage) && !o.imported
     && inDay(o.stage_changed_at)).sort((x, y) => Date.parse(y.stage_changed_at) - Date.parse(x.stage_changed_at)), [orders, inDay])
+  // Each number keeps the rows behind it, so clicking a card lists them.
   const stats = useMemo(() => {
-    const count = (fn) => mine.filter(fn).length
     const cleared = mine.filter((r) => r.kind === 'cleared')
     const to = (box) => cleared.filter((r) => r.meta?.to === box).length
+    const lists = {
+      cleared: { label: 'Cleared from Pending', rows: cleared },
+      ready: { label: 'Marked READY', rows: mine.filter((r) => r.kind === 'ready' && /^Marked/.test(r.summary || '')) },
+      address: { label: 'Addresses updated', rows: mine.filter((r) => r.kind === 'address') },
+      calls: { label: 'Calls logged', rows: mine.filter((r) => r.kind === 'call') },
+      recovered: { label: 'Recovered from follow-ups', orders: orders.filter((o) => o.followup_state === 'confirmed' && inDay(o.followup_closed_at))
+        .sort((x, y) => Date.parse(y.followup_closed_at) - Date.parse(x.followup_closed_at)), when: 'followup_closed_at', what: 'Confirmed after follow-up' },
+      booked: { label: 'Booked (team)', orders: bookedRows, when: 'stage_changed_at', what: 'Booked' },
+      cancelled: { label: 'Cancelled', rows: mine.filter((r) => r.kind === 'stage' && /cancel/i.test(r.summary || '')) },
+      back: { label: 'Back from archive', rows: activity.filter((r) => r.kind === 'archive' && /back (from archive|to Pending)/i.test(r.summary || '')) },
+    }
+    const n = (k) => (lists[k].rows || lists[k].orders).length
     return {
-      cleared: cleared.length,
+      lists,
+      cleared: n('cleared'),
       clearedSplit: { ready: to('ready'), followups: to('followups'), screenshot: to('screenshot'), cancelled: to('cancelled') },
-      ready: count((r) => r.kind === 'ready' && /^Marked/.test(r.summary || '')),
-      address: count((r) => r.kind === 'address'),
-      calls: count((r) => r.kind === 'call'),
-      cancelled: count((r) => r.kind === 'stage' && /cancel/i.test(r.summary || '')),
-      recovered: orders.filter((o) => o.followup_state === 'confirmed' && inDay(o.followup_closed_at)).length,
-      back: activity.filter((r) => r.kind === 'archive' && /back (from archive|to Pending)/i.test(r.summary || '')).length,
-      booked: bookedRows.length,
+      ready: n('ready'), address: n('address'), calls: n('calls'), cancelled: n('cancelled'),
+      recovered: n('recovered'), back: n('back'), booked: n('booked'),
     }
   }, [mine, activity, orders, inDay, bookedRows])
+  const [statOpen, setStatOpen] = useState(null)
+  const shownStat = statOpen ? stats.lists[statOpen] : null
+  const toggleStat = (key) => setStatOpen((cur) => (cur === key ? null : key))
 
   // ---------- attendance ----------
   const lastActiveBy = useMemo(() => {
@@ -303,15 +314,43 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
             ))}
           </header>
           <div className="ad-stats">
-            <Stat value={stats.cleared} label="Cleared from Pending" detail={`READY ${stats.clearedSplit.ready} · Follow-ups ${stats.clearedSplit.followups} · Screenshot ${stats.clearedSplit.screenshot} · Cancelled ${stats.clearedSplit.cancelled}`} wide />
-            <Stat value={stats.ready} label="Marked READY" onClick={() => setLogTab('ready')} />
-            <Stat value={stats.address} label="Addresses updated" onClick={() => setLogTab('address')} />
-            <Stat value={stats.calls} label="Calls logged" onClick={() => setLogTab('call')} />
-            <Stat value={stats.recovered} label="Recovered from follow-ups" tone="good" onClick={() => setLogTab('followup')} />
-            <Stat value={stats.booked} label="Booked (team)" onClick={() => setLogTab('booked')} />
-            <Stat value={stats.cancelled} label="Cancelled" onClick={() => setLogTab('cancel')} />
-            <Stat value={stats.back} label="Back from archive" onClick={() => setLogTab('archive')} />
+            {[
+              ['cleared', stats.cleared, 'Cleared from Pending', { wide: true, detail: `READY ${stats.clearedSplit.ready} · Follow-ups ${stats.clearedSplit.followups} · Screenshot ${stats.clearedSplit.screenshot} · Cancelled ${stats.clearedSplit.cancelled}` }],
+              ['ready', stats.ready, 'Marked READY'],
+              ['address', stats.address, 'Addresses updated'],
+              ['calls', stats.calls, 'Calls logged'],
+              ['recovered', stats.recovered, 'Recovered from follow-ups', { tone: 'good' }],
+              ['booked', stats.booked, 'Booked (team)'],
+              ['cancelled', stats.cancelled, 'Cancelled'],
+              ['back', stats.back, 'Back from archive'],
+            ].map(([key, value, label, extra = {}]) => (
+              <Stat key={key} value={value} label={label} {...extra} active={statOpen === key} onClick={() => toggleStat(key)} />
+            ))}
           </div>
+          {shownStat && (
+            <div className="ad-drill">
+              <div className="ad-drill-head">
+                <strong>{shownStat.label}</strong>
+                <span className="td-small">{(shownStat.rows || shownStat.orders).length} · {day === 'today' ? 'today' : 'yesterday'}{shownStat.rows && who ? ` · ${who}` : ''}</span>
+                <span className="td-card-spacer" />
+                <button type="button" className="td-pill" onClick={() => setStatOpen(null)}>Close ✕</button>
+              </div>
+              {(shownStat.rows || shownStat.orders).length === 0 ? <div className="td-empty">Nothing yet.</div> : (
+                <div className="ac-log ad-drill-list">
+                  {shownStat.rows ? shownStat.rows.map((r) => (
+                    <LogRow key={r.id} r={r} orders={orders} onOpen={open} onOpenChat={(cid) => setSelected({ conversationId: cid, orderId: null })} />
+                  )) : shownStat.orders.map((o) => (
+                    <button key={o.id} type="button" className="ac-entry" onClick={() => open(o)}>
+                      <span className="ac-time">{time(o[shownStat.when])}</span>
+                      <span className="ac-actor">{o.order_number}</span>
+                      <span className="ac-kind">{shownStat.what}</span>
+                      <span className="ac-summary">{o.customer_name} · {o.city || ''}{o.tracking_number ? ` · ${o.tracking_number}` : ''}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </section>
 
         {/* ---------- Warnings ---------- */}
@@ -417,25 +456,9 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
             )
           ) : logRows.length === 0 ? <div className="td-empty">Nothing here.</div> : (
             <div className="ac-log">
-              {logRows.slice(0, 500).map((r) => {
-                const order = r.order_id ? orders.find((o) => o.id === r.order_id) : null
-                const target = order ? () => open(order)
-                  : r.conversation_id ? () => setSelected({ conversationId: r.conversation_id, orderId: null }) : null
-                return (
-                  <button key={r.id} type="button" className="ac-entry" disabled={!target} onClick={target || undefined}>
-                    <span className="ac-time">{time(r.created_at)}</span>
-                    <span className="ac-actor">{r.actor_name || 'System'}</span>
-                    <span className={`ac-kind ac-kind-${r.kind}`}>{KIND_LABELS[r.kind] || r.kind}</span>
-                    {r.kind === 'address' && (r.meta?.new || r.meta?.changes) ? (
-                      <span className="ac-summary ac-addr">
-                        <span className="ac-addr-title">{(r.summary || '').replace(/^Updated address for /, 'Address · ')}</span>
-                        <span className="ac-addr-line"><em>Before</em>{r.meta.old || 'not recorded'}</span>
-                        <span className="ac-addr-line is-new"><em>After</em>{r.meta.new || Object.values(r.meta.changes || {}).filter(Boolean).join(', ')}</span>
-                      </span>
-                    ) : <span className="ac-summary">{r.summary}</span>}
-                  </button>
-                )
-              })}
+              {logRows.slice(0, 500).map((r) => (
+                <LogRow key={r.id} r={r} orders={orders} onOpen={open} onOpenChat={(cid) => setSelected({ conversationId: cid, orderId: null })} />
+              ))}
             </div>
           )}
         </section>
@@ -482,9 +505,32 @@ export default function Admin({ data, isMobileView, onChatOpenChange }) {
   )
 }
 
-function Stat({ value, label, detail, tone, wide, onClick }) {
+const CLEARED_TO = { ready: 'READY', followups: 'Follow-ups', screenshot: 'Screenshot', cancelled: 'Cancelled', closed: 'Closed' }
+
+// One activity entry; click opens the order (or the chat).
+function LogRow({ r, orders, onOpen, onOpenChat }) {
+  const order = r.order_id ? orders.find((o) => o.id === r.order_id) : null
+  const target = order ? () => onOpen(order) : r.conversation_id ? () => onOpenChat(r.conversation_id) : null
+  const kindLabel = r.kind === 'cleared' && r.meta?.to ? `→ ${CLEARED_TO[r.meta.to] || r.meta.to}` : (KIND_LABELS[r.kind] || r.kind)
   return (
-    <button type="button" className={`ad-stat ${wide ? 'is-wide' : ''} ${tone ? `is-${tone}` : ''}`} onClick={onClick} disabled={!onClick}>
+    <button type="button" className="ac-entry" disabled={!target} onClick={target || undefined}>
+      <span className="ac-time">{time(r.created_at)}</span>
+      <span className="ac-actor">{r.actor_name || 'System'}</span>
+      <span className={`ac-kind ac-kind-${r.kind}`}>{kindLabel}</span>
+      {r.kind === 'address' && (r.meta?.new || r.meta?.changes) ? (
+        <span className="ac-summary ac-addr">
+          <span className="ac-addr-title">{(r.summary || '').replace(/^Updated address for /, 'Address · ')}</span>
+          <span className="ac-addr-line"><em>Before</em>{r.meta.old || 'not recorded'}</span>
+          <span className="ac-addr-line is-new"><em>After</em>{r.meta.new || Object.values(r.meta.changes || {}).filter(Boolean).join(', ')}</span>
+        </span>
+      ) : <span className="ac-summary">{r.kind === 'cleared' ? (r.summary || '').replace(/ → .*$/, '') : r.summary}</span>}
+    </button>
+  )
+}
+
+function Stat({ value, label, detail, tone, wide, onClick, active }) {
+  return (
+    <button type="button" className={`ad-stat ${wide ? 'is-wide' : ''} ${tone ? `is-${tone}` : ''} ${active ? 'is-active' : ''}`} onClick={onClick} disabled={!onClick}>
       <span className="ad-stat-value">{value}</span>
       <span className="ad-stat-label">{label}</span>
       {detail && <span className="ad-stat-detail">{detail}</span>}

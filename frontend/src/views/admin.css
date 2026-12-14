@@ -256,3 +256,11 @@
 .ac-addr-line em { font-style: normal; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: var(--wa-text-muted); padding-top: 2px; }
 .ac-addr-line.is-new { color: var(--wa-text-primary); }
 .ac-addr-line.is-new em { color: #00704f; }
+
+/* Today's numbers: click a card to list what's behind it */
+.ad-stat:not(:disabled):hover { border-color: #c9d3d8; }
+.ad-stat.is-active { border-color: #111b21; box-shadow: inset 0 0 0 1px #111b21; }
+.ad-drill { margin: 0 16px 16px; border: 1px solid var(--wa-panel-border); border-radius: 12px; overflow: hidden; }
+.ad-drill-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #f7f9fa; border-bottom: 1px solid var(--wa-panel-border); }
+.ad-drill-head strong { font-size: 14px; color: var(--wa-text-primary); }
+.ad-drill-list { max-height: 420px; overflow-y: auto; }
